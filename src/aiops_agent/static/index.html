@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AIOps RCA Multi-Agent (Phase 1 MVP)</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #e2e8f0; --muted: #94a3b8; --blue: #38bdf8; --green: #34d399; --amber: #fbbf24; --red: #f87171; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); padding: 20px; }
+    .wrap { max-width: 1120px; margin: 0 auto; display: grid; grid-template-columns: 320px 1fr; gap: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    h2, h3 { margin: 0 0 10px; font-size: 15px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+    input, textarea, select, button { font: inherit; border-radius: 6px; border: 1px solid var(--border); }
+    input, textarea, select { width: 100%; background: #0f172a; color: var(--text); padding: 8px; font-size: 13px; }
+    textarea { min-height: 110px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+    button { background: #0284c7; color: #fff; padding: 8px 12px; cursor: pointer; border: none; font-size: 13px; }
+    button:hover { opacity: 0.9; }
+    button.sec { background: #334155; }
+    button.ok { background: #059669; }
+    button.danger { background: #dc2626; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+    .sess-item { padding: 8px; border: 1px solid var(--border); border-radius: 6px; margin-top: 6px; cursor: pointer; font-size: 12px; }
+    .sess-item.active { border-color: var(--blue); background: #0f172a; }
+    .badge { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 11px; background: #334155; }
+    .events { max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+    .evt { background: #0f172a; border-left: 3px solid var(--blue); padding: 8px 10px; border-radius: 4px; font-size: 13px; white-space: pre-wrap; }
+    .evt.warn { border-left-color: var(--amber); }
+    .evt.err { border-left-color: var(--red); }
+    .evt.done { border-left-color: var(--green); }
+    .approval-box { margin-top: 12px; border: 1px solid var(--amber); background: rgba(251, 191, 36, 0.08); padding: 12px; border-radius: 8px; display: none; }
+    .report { margin-top: 12px; background: #0f172a; padding: 12px; border-radius: 8px; font-size: 13px; white-space: pre-wrap; border: 1px solid var(--border); display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h2>1. 会话隔离控制</h2>
+      <label>当前用户 (X-User-Id)</label>
+      <div class="row">
+        <input id="userId" value="alice" />
+        <button class="sec" onclick="loadSessions()">切换/刷新</button>
+      </div>
+      <label>新建故障排查会话</label>
+      <div class="row">
+        <input id="newTitle" placeholder="例如：订单接口 503 排查" value="订单超时故障" />
+        <button onclick="createSession()">新建会话</button>
+      </div>
+      <label>当前会话 ID（重启服务后可点列表恢复）</label>
+      <input id="sessionId" placeholder="点击下方或先新建会话" />
+      <div id="sessionList"></div>
+    </div>
+
+    <div class="card">
+      <h2>2. 故障日志输入 &amp; SSE 实时流</h2>
+      <div class="row">
+        <button class="sec" onclick="fillHighRisk()">填充高危示例 (HikariCP 打满)</button>
+        <button class="sec" onclick="fillLowRisk()">填充低危示例 (轻量缓存抖动)</button>
+        <button class="sec" onclick="inspectState()">查询 Checkpoint 状态</button>
+      </div>
+      <label>故障摘要</label>
+      <input id="summary" />
+      <label>原始日志</label>
+      <textarea id="logs"></textarea>
+      <div class="row">
+        <button onclick="startRun()">开始排查 (POST /runs/stream)</button>
+      </div>
+
+      <div id="approvalBox" class="approval-box">
+        <h3 style="color: var(--amber);">⚠ 检测到高危止血动作，等待人工审批 (HITL Checkpoint 已落盘)</h3>
+        <div id="approvalDetail" style="font-size: 13px; white-space: pre-wrap;"></div>
+        <label>审批备注</label>
+        <input id="approvalComment" value="同意立即限流并杀掉慢查询" />
+        <div class="row">
+          <button class="ok" onclick="submitApproval('approved')">批准执行 (Resume)</button>
+          <button class="danger" onclick="submitApproval('rejected')">拒绝操作 (Abort)</button>
+        </div>
+      </div>
+
+      <div id="events" class="events"></div>
+      <div id="report" class="report"></div>
+    </div>
+  </div>
+
+<script>
+const HIGH_LOG = `2026-12-05 14:12:03.219 ERROR 18420 --- [http-nio-8080-exec-42] o.h.engine.jdbc.spi.SqlExceptionHelper : HikariPool-1 - Connection is not available, request timed out after 30000ms.
+2026-12-05 14:12:04.015 WARN  18420 --- [report-worker-3] c.order.dao.OrderSlowSqlMonitor : Slow query detected (duration=28450ms): SELECT * FROM t_order_detail WHERE create_time >= '2026-11-01'
+2026-12-05 14:12:04.889 ERROR 18420 --- [http-nio-8080-exec-48] c.a.order.controller.OrderController : Active connections=20/20, idle=0, pendingThreads=64 -> HTTP 503`;
+
+const LOW_LOG = `2026-12-05 14:05:10.012 INFO 9210 --- ProductCacheService : Cache miss ratio spike on key prefix 'product:detail:' (miss=14.2%)
+2026-12-05 14:05:25.901 INFO 9210 --- ProductCacheService : Cache hit ratio recovered to 96.4%, response latency p99=18ms`;
+
+function headers() {
+  return { "Content-Type": "application/json", "X-User-Id": document.getElementById("userId").value.trim() || "demo-user" };
+}
+function fillHighRisk() {
+  document.getElementById("summary").value = "线上订单结算接口大面积报 HTTP 503";
+  document.getElementById("logs").value = HIGH_LOG;
+}
+function fillLowRisk() {
+  document.getElementById("summary").value = "商品详情页缓存命中率短时波动告警";
+  document.getElementById("logs").value = LOW_LOG;
+}
+function appendEvent(title, body, cls = "") {
+  const box = document.getElementById("events");
+  const div = document.createElement("div");
+  div.className = "evt " + cls;
+  div.textContent = `[${title}] ${body}`;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+async function loadSessions() {
+  const res = await fetch("/api/v1/sessions", { headers: headers() });
+  const list = await res.json();
+  const root = document.getElementById("sessionList");
+  const current = document.getElementById("sessionId").value;
+  root.innerHTML = list.map(s => `
+    <div class="sess-item ${s.session_id === current ? "active" : ""}" onclick="selectSession('${s.session_id}')">
+      <div><b>${s.title}</b> <span class="badge">${s.status}</span></div>
+      <div style="color: var(--muted); margin-top: 3px;">${s.session_id}</div>
+    </div>
+  `).join("") || '<div style="color:var(--muted);font-size:12px;margin-top:8px;">当前用户暂无会话</div>';
+}
+async function selectSession(id) {
+  document.getElementById("sessionId").value = id;
+  await loadSessions();
+  await inspectState();
+}
+async function createSession() {
+  const title = document.getElementById("newTitle").value.trim() || "New Incident";
+  const res = await fetch("/api/v1/sessions", { method: "POST", headers: headers(), body: JSON.stringify({ title }) });
+  const s = await res.json();
+  document.getElementById("sessionId").value = s.session_id;
+  document.getElementById("events").innerHTML = "";
+  document.getElementById("report").style.display = "none";
+  document.getElementById("approvalBox").style.display = "none";
+  await loadSessions();
+}
+async function inspectState() {
+  const sid = document.getElementById("sessionId").value.trim();
+  if (!sid) return;
+  const res = await fetch(`/api/v1/sessions/${sid}`, { headers: headers() });
+  const data = await res.json();
+  if (!res.ok) { appendEvent("HTTP " + res.status, data.detail || JSON.stringify(data), "err"); return; }
+  if (data.pending_approval) {
+    showApproval(data.pending_approval);
+  } else {
+    document.getElementById("approvalBox").style.display = "none";
+  }
+  if (data.state && data.state.final_report) {
+    const r = document.getElementById("report");
+    r.textContent = data.state.final_report;
+    r.style.display = "block";
+  }
+}
+function showApproval(p) {
+  document.getElementById("approvalDetail").textContent =
+    `拟执行动作: ${p.proposed_action}\n疑似根因: ${p.suspected_root_cause}\n处置方案:\n${p.remediation_plan}`;
+  document.getElementById("approvalBox").style.display = "block";
+}
+async function readSSE(url, payload) {
+  const res = await fetch(url, { method: "POST", headers: headers(), body: JSON.stringify(payload) });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    appendEvent("请求被拒绝 HTTP " + res.status, err.detail, "err");
+    return;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    const frames = buf.split("\n\n");
+    buf = frames.pop();
+    for (const frame of frames) {
+      const dataLine = frame.split("\n").find(l => l.startsWith("data: "));
+      if (!dataLine) continue;
+      const evt = JSON.parse(dataLine.slice(6));
+      if (evt.type === "run_started") {
+        appendEvent("开始", `run_id=${evt.run_id} (${evt.mode})`);
+      } else if (evt.type === "node_finished") {
+        appendEvent("节点完成: " + evt.node, evt.summary);
+      } else if (evt.type === "approval_required") {
+        appendEvent("等待人工审批", evt.proposed_action, "warn");
+        showApproval(evt);
+      } else if (evt.type === "run_finished") {
+        appendEvent("本轮结束", `status=${evt.status}, 耗时=${evt.duration_ms}ms`, "done");
+        if (evt.final_report) {
+          const r = document.getElementById("report");
+          r.textContent = evt.final_report;
+          r.style.display = "block";
+        }
+      } else if (evt.type === "run_error") {
+        appendEvent("执行异常", evt.error, "err");
+      }
+    }
+  }
+  await loadSessions();
+}
+async function startRun() {
+  const sid = document.getElementById("sessionId").value.trim();
+  if (!sid) { alert("请先新建或选择一个会话"); return; }
+  document.getElementById("events").innerHTML = "";
+  document.getElementById("report").style.display = "none";
+  document.getElementById("approvalBox").style.display = "none";
+  await readSSE(`/api/v1/sessions/${sid}/runs/stream`, {
+    incident_summary: document.getElementById("summary").value,
+    raw_logs: document.getElementById("logs").value,
+  });
+}
+async function submitApproval(decision) {
+  const sid = document.getElementById("sessionId").value.trim();
+  document.getElementById("approvalBox").style.display = "none";
+  await readSSE(`/api/v1/sessions/${sid}/approve/stream`, {
+    decision,
+    comment: document.getElementById("approvalComment").value,
+  });
+}
+fillHighRisk();
+loadSessions();
+</script>
+</body>
+</html>

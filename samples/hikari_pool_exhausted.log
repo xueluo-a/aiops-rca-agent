@@ -1,0 +1,8 @@
+2026-12-05 14:12:01.104  WARN 18420 --- [http-nio-8080-exec-41] com.zaxxer.hikari.pool.HikariPool : HikariPool-1 - Thread starvation or clock leap detected (housekeeper delta=48s120ms).
+2026-12-05 14:12:03.218  WARN 18420 --- [http-nio-8080-exec-42] o.h.engine.jdbc.spi.SqlExceptionHelper : SQL Error: 0, SQLState: null
+2026-12-05 14:12:03.219 ERROR 18420 --- [http-nio-8080-exec-42] o.h.engine.jdbc.spi.SqlExceptionHelper : HikariPool-1 - Connection is not available, request timed out after 30000ms.
+2026-12-05 14:12:03.221 ERROR 18420 --- [http-nio-8080-exec-42] c.a.order.controller.OrderController : POST /api/orders/checkout failed: org.springframework.transaction.CannotCreateTransactionException: Could not open JPA EntityManager for transaction
+	at com.zaxxer.hikari.pool.HikariPool.getConnection(HikariPool.java:181)
+	at com.order.service.OrderReportService.exportDailyOrders(OrderReportService.java:94)
+2026-12-05 14:12:04.015  WARN 18420 --- [report-worker-3] c.order.dao.OrderSlowSqlMonitor : Slow query detected (duration=28450ms): SELECT * FROM t_order_detail WHERE create_time >= '2026-11-01' AND status = 'PAID' ORDER BY id DESC
+2026-12-05 14:12:04.889 ERROR 18420 --- [http-nio-8080-exec-48] c.a.order.controller.OrderController : Active connections=20/20, idle=0, pendingThreads=64 -> HTTP 503 Service Unavailable

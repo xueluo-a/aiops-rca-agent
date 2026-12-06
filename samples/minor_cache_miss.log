@@ -1,0 +1,3 @@
+2026-12-05 14:05:10.012  INFO 9210 --- [http-nio-8080-exec-12] c.a.catalog.service.ProductCacheService : Cache miss ratio spike on key prefix 'product:detail:' (miss=14.2%, threshold=10.0%)
+2026-12-05 14:05:18.440  INFO 9210 --- [cache-refresh-1] c.a.catalog.service.ProductCacheService : Background warm-up completed for 120 hot SKUs in 340ms
+2026-12-05 14:05:25.901  INFO 9210 --- [http-nio-8080-exec-15] c.a.catalog.service.ProductCacheService : Cache hit ratio recovered to 96.4%, response latency p99=18ms

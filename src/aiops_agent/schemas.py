@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, Field
+
+SessionStatus = Literal["idle", "running", "awaiting_approval", "completed", "failed"]
+RiskLevel = Literal["low", "high"]
+
+
+# ==============================================================================
+# 1. REST 接口请求与响应模型（等价 Spring Boot 里的 DTO / VO）
+# ==============================================================================
+
+
+class CreateSessionRequest(BaseModel):
+    title: str = Field(default="New Incident", min_length=1, max_length=120)
+
+
+class SessionInfo(BaseModel):
+    session_id: str
+    owner_id: str
+    title: str
+    status: SessionStatus
+    created_at: str
+    updated_at: str
+
+
+class RunIncidentRequest(BaseModel):
+    incident_summary: str = Field(min_length=1, max_length=500)
+    raw_logs: str = Field(min_length=1, max_length=30_000)
+
+
+class ApprovalRequest(BaseModel):
+    decision: Literal["approved", "rejected"]
+    comment: str = Field(default="", max_length=500)
+
+
+class SessionStateResponse(BaseModel):
+    session: SessionInfo
+    state: dict[str, Any]
+    pending_approval: dict[str, Any] | None = None
+
+
+# ==============================================================================
+# 2. LangGraph 节点内部使用的结构化推理结果
+# ==============================================================================
+
+
+class TriageResult(BaseModel):
+    severity: Literal["P0", "P1", "P2", "P3"]
+    category: str
+    key_symptoms: list[str]
+
+
+class DiagnosisResult(BaseModel):
+    suspected_root_cause: str
+    evidence: list[str]
+    remediation_plan: str
+    risk_level: RiskLevel
+    proposed_action: str
+
+
+# ==============================================================================
+# 3. SSE 实时推送事件（Discriminated Union，由 type 字段唯一区分）
+# ==============================================================================
+
+
+class RunStartedEvent(BaseModel):
+    type: Literal["run_started"] = "run_started"
+    session_id: str
+    run_id: str
+    mode: Literal["start", "resume"]
+
+
+class NodeFinishedEvent(BaseModel):
+    type: Literal["node_finished"] = "node_finished"
+    node: str
+    summary: str
+    payload: dict[str, Any]
+
+
+class ApprovalRequiredEvent(BaseModel):
+    type: Literal["approval_required"] = "approval_required"
+    session_id: str
+    proposed_action: str
+    risk_level: RiskLevel
+    remediation_plan: str
+    suspected_root_cause: str
+
+
+class RunFinishedEvent(BaseModel):
+    type: Literal["run_finished"] = "run_finished"
+    session_id: str
+    status: Literal["completed", "awaiting_approval"]
+    final_report: str | None = None
+    duration_ms: float
+
+
+class RunErrorEvent(BaseModel):
+    type: Literal["run_error"] = "run_error"
+    session_id: str
+    error: str
+
+
+SSEEvent = Annotated[
+    RunStartedEvent
+    | NodeFinishedEvent
+    | ApprovalRequiredEvent
+    | RunFinishedEvent
+    | RunErrorEvent,
+    Field(discriminator="type"),
+]
