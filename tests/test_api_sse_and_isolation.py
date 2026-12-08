@@ -16,6 +16,9 @@ def _make_settings(tmp_path: Path) -> AppSettings:
     return AppSettings(
         USE_MOCK_LLM=True,
         CHECKPOINT_BACKEND="sqlite",
+        SESSION_BACKEND="sqlite",
+        LOCK_BACKEND="memory",
+        STREAM_BACKEND="memory",
         SQLITE_DB_PATH=tmp_path / "checkpoints.db",
         SESSION_DB_PATH=tmp_path / "sessions.db",
     )

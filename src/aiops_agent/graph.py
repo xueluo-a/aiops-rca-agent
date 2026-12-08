@@ -14,7 +14,34 @@ from openai import AsyncOpenAI, BadRequestError
 from pydantic import BaseModel
 
 from aiops_agent.config import AppSettings
-from aiops_agent.schemas import DiagnosisResult, TriageResult
+from aiops_agent.context import (
+    add_usage_dicts,
+    extract_openai_usage,
+    format_history_context,
+    smart_truncate_logs,
+)
+from aiops_agent.schemas import DiagnosisResult, RoundSummary, TokenUsage, TriageResult
+
+# 静态 System Prompt：提升为模块级常量，确保同任务连续请求前缀稳定（Prompt Cache 友好）
+TRIAGE_SYSTEM_PROMPT = (
+    "你是一名资深 AIOps 故障分诊专家。请根据故障描述、同会话历史记录（如有）和日志"
+    "提取结构化分诊结果，严格只输出合法 JSON，不要包含 Markdown 代码块或多余解释。\n"
+    "JSON 字段要求：\n"
+    '- "severity": 只能是 "P0" | "P1" | "P2" | "P3"\n'
+    '- "category": 故障类别短语（中文）\n'
+    '- "key_symptoms": 2~4 条关键异常现象列表（字符串数组）'
+)
+
+DIAGNOSE_SYSTEM_PROMPT = (
+    "你是一名资深后端故障根因分析专家。结合分诊结果、同会话历史记录（如有）与日志，给出根因和修复方案，"
+    "严格只输出合法 JSON，不要包含 Markdown 代码块或多余解释。\n"
+    "JSON 字段要求：\n"
+    '- "suspected_root_cause": 根因定位结论（中文）\n'
+    '- "evidence": 引用的日志证据列表（字符串数组）\n'
+    '- "remediation_plan": 分步骤处置方案（中文）\n'
+    '- "risk_level": 若建议限流/重启/杀慢查询/回滚等线上变更填 "high"，仅需观察填 "low"\n'
+    '- "proposed_action": 一行拟执行的动作标识（如 kill_slow_queries(...) 或 observe_only）'
+)
 
 # ==============================================================================
 # 1. 图状态定义（State）：所有节点共同读写的一张“任务工单”
@@ -25,6 +52,7 @@ class IncidentState(TypedDict, total=False):
     messages: Annotated[list[AnyMessage], add_messages]
     incident_summary: str
     raw_logs: str
+    log_truncated: bool
 
     # Step 1：triage_node 产出的故障分诊信息
     severity: str
@@ -46,6 +74,10 @@ class IncidentState(TypedDict, total=False):
     execution_result: str
     final_report: str
 
+    # 跨轮追问与成本观测（全部存在会话级 State，避免并发串号）
+    run_history: list[dict[str, Any]]
+    run_token_usage: dict[str, int]
+
 
 # ==============================================================================
 # 2. 分析器接口与双实现（Mock 规则版 + 阿里云百炼/OpenAI 真实版）
@@ -55,13 +87,21 @@ class IncidentState(TypedDict, total=False):
 class IncidentAnalyzer(Protocol):
     """故障分析接口（等价 Java interface，方便在测试与无 Key 演示时替换实现）。"""
 
-    async def triage(self, incident_summary: str, raw_logs: str) -> TriageResult: ...
+    async def triage(
+        self,
+        incident_summary: str,
+        raw_logs: str,
+        *,
+        history_context: str = "",
+    ) -> TriageResult: ...
 
     async def diagnose(
         self,
         incident_summary: str,
         raw_logs: str,
         triage: TriageResult,
+        *,
+        history_context: str = "",
     ) -> DiagnosisResult: ...
 
     async def aclose(self) -> None: ...
@@ -73,7 +113,13 @@ class RuleBasedMockAnalyzer:
     def __init__(self, artificial_delay: float = 0.0) -> None:
         self._artificial_delay = artificial_delay
 
-    async def triage(self, incident_summary: str, raw_logs: str) -> TriageResult:
+    async def triage(
+        self,
+        incident_summary: str,
+        raw_logs: str,
+        *,
+        history_context: str = "",
+    ) -> TriageResult:
         if self._artificial_delay > 0:
             await asyncio.sleep(self._artificial_delay)
 
@@ -111,16 +157,20 @@ class RuleBasedMockAnalyzer:
         incident_summary: str,
         raw_logs: str,
         triage: TriageResult,
+        *,
+        history_context: str = "",
     ) -> DiagnosisResult:
         if self._artificial_delay > 0:
             await asyncio.sleep(self._artificial_delay)
 
+        history_note = "（已结合同会话历史排查记录综合分析）" if history_context else ""
         text = f"{incident_summary}\n{raw_logs}".lower()
         if "hikaripool" in text or "connection is not available" in text:
             return DiagnosisResult(
                 suspected_root_cause=(
                     "报表导出接口 OrderReportService.exportDailyOrders 执行全表慢查询"
                     "（耗时 28.4s），长期占用 HikariCP 连接，导致主交易接口连接池打满引发 503。"
+                    f"{history_note}"
                 ),
                 evidence=[
                     "HikariPool-1 - Connection is not available, request timed out after 30000ms",
@@ -139,7 +189,9 @@ class RuleBasedMockAnalyzer:
             )
         if triage.severity in {"P0", "P1"}:
             return DiagnosisResult(
-                suspected_root_cause="核心链路资源耗尽或下游依赖持续阻塞，需要人工介入止血。",
+                suspected_root_cause=(
+                    f"核心链路资源耗尽或下游依赖持续阻塞，需要人工介入止血。{history_note}"
+                ),
                 evidence=[line.strip() for line in raw_logs.splitlines()[:3] if line.strip()],
                 remediation_plan="建议先保留堆快照/线程栈，再重启异常实例并临时限流。",
                 risk_level="high",
@@ -148,6 +200,7 @@ class RuleBasedMockAnalyzer:
         return DiagnosisResult(
             suspected_root_cause=(
                 "Redis 热点 SKU 缓存短暂过期引起轻度回源，后台预热任务已自动恢复。"
+                f"{history_note}"
             ),
             evidence=[line.strip() for line in raw_logs.splitlines()[:3] if line.strip()],
             remediation_plan="无需高危变更，建议持续观察 15 分钟并增加热点 Key 随机过期抖动。",
@@ -185,7 +238,7 @@ class OpenAIIncidentAnalyzer:
         system_prompt: str,
         user_prompt: str,
         schema_cls: type[T],
-    ) -> T:
+    ) -> tuple[T, TokenUsage]:
         kwargs: dict[str, Any] = {
             "model": self._model,
             "messages": [
@@ -209,51 +262,51 @@ class OpenAIIncidentAnalyzer:
 
         content = resp.choices[0].message.content or "{}"
         cleaned = _strip_json_fences(content)
-        return schema_cls.model_validate_json(cleaned)
+        parsed = schema_cls.model_validate_json(cleaned)
+        usage_dict = extract_openai_usage(getattr(resp, "usage", None))
+        return parsed, TokenUsage(**usage_dict)
 
-    async def triage(self, incident_summary: str, raw_logs: str) -> TriageResult:
-        system_prompt = (
-            "你是一名资深 AIOps 故障分诊专家。请根据故障描述和日志提取结构化分诊结果，"
-            "严格只输出合法 JSON，不要包含 Markdown 代码块或多余解释。\n"
-            "JSON 字段要求：\n"
-            '- "severity": 只能是 "P0" | "P1" | "P2" | "P3"\n'
-            '- "category": 故障类别短语（中文）\n'
-            '- "key_symptoms": 2~4 条关键异常现象列表（字符串数组）'
-        )
-        user_prompt = f"故障摘要：\n{incident_summary}\n\n原始日志：\n{raw_logs[:8000]}"
-        return await self._ask_structured(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
+    async def triage(
+        self,
+        incident_summary: str,
+        raw_logs: str,
+        *,
+        history_context: str = "",
+    ) -> TriageResult:
+        parts: list[str] = []
+        if history_context:
+            parts.append(history_context)
+        parts.append(f"当前故障摘要：\n{incident_summary}\n\n当前日志：\n{raw_logs}")
+        parsed, usage = await self._ask_structured(
+            system_prompt=TRIAGE_SYSTEM_PROMPT,
+            user_prompt="\n\n".join(parts),
             schema_cls=TriageResult,
         )
+        return parsed.model_copy(update={"llm_usage": usage})
 
     async def diagnose(
         self,
         incident_summary: str,
         raw_logs: str,
         triage: TriageResult,
+        *,
+        history_context: str = "",
     ) -> DiagnosisResult:
-        system_prompt = (
-            "你是一名资深后端故障根因分析专家。结合分诊结果与日志，给出根因和修复方案，"
-            "严格只输出合法 JSON，不要包含 Markdown 代码块或多余解释。\n"
-            "JSON 字段要求：\n"
-            '- "suspected_root_cause": 根因定位结论（中文）\n'
-            '- "evidence": 引用的日志证据列表（字符串数组）\n'
-            '- "remediation_plan": 分步骤处置方案（中文）\n'
-            '- "risk_level": 若建议限流/重启/杀慢查询/回滚等线上变更填 "high"，仅需观察填 "low"\n'
-            '- "proposed_action": 一行拟执行的动作标识（如 kill_slow_queries(...) 或 observe_only）'
-        )
-        user_prompt = (
-            f"故障摘要：\n{incident_summary}\n\n"
+        parts: list[str] = []
+        if history_context:
+            parts.append(history_context)
+        parts.append(
+            f"当前故障摘要：\n{incident_summary}\n\n"
             f"分诊结果：severity={triage.severity}, category={triage.category}, "
             f"symptoms={triage.key_symptoms}\n\n"
-            f"原始日志：\n{raw_logs[:8000]}"
+            f"当前日志：\n{raw_logs}"
         )
-        return await self._ask_structured(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
+        parsed, usage = await self._ask_structured(
+            system_prompt=DIAGNOSE_SYSTEM_PROMPT,
+            user_prompt="\n\n".join(parts),
             schema_cls=DiagnosisResult,
         )
+        return parsed.model_copy(update={"llm_usage": usage})
 
     async def aclose(self) -> None:
         await self._client.close()
@@ -267,8 +320,12 @@ class OpenAIIncidentAnalyzer:
 def build_incident_graph(
     analyzer: IncidentAnalyzer,
     checkpointer: BaseCheckpointSaver[Any],
+    *,
+    log_budget_chars: int = 8_000,
+    log_error_context_lines: int = 2,
+    max_history_rounds: int = 3,
 ):
-    """构建 Phase 1 故障排查状态机并挂载 Checkpointer。
+    """构建 Phase 1/2 故障排查状态机并挂载 Checkpointer。
 
     流转路径：
       START -> triage_node -> diagnose_node
@@ -278,14 +335,22 @@ def build_incident_graph(
 
     async def triage_node(state: IncidentState) -> dict[str, Any]:
         summary = state.get("incident_summary", "")
-        logs = state.get("raw_logs", "")
-        result = await analyzer.triage(summary, logs)
+        raw_logs = state.get("raw_logs", "")
+        prepared_logs, truncated = smart_truncate_logs(
+            raw_logs,
+            log_budget_chars,
+            context_lines=log_error_context_lines,
+        )
+        history_ctx = format_history_context(state.get("run_history", []), max_history_rounds)
+        result = await analyzer.triage(summary, prepared_logs, history_context=history_ctx)
         trace = AIMessage(content=f"[Triage] {result.severity} | {result.category}")
         return {
             "messages": [trace],
+            "log_truncated": truncated,
             "severity": result.severity,
             "category": result.category,
             "key_symptoms": result.key_symptoms,
+            "run_token_usage": result.llm_usage.model_dump(),
         }
 
     async def diagnose_node(state: IncidentState) -> dict[str, Any]:
@@ -294,21 +359,34 @@ def build_incident_graph(
             category=state.get("category", "未知故障"),
             key_symptoms=state.get("key_symptoms", []),
         )
+        prepared_logs, truncated = smart_truncate_logs(
+            state.get("raw_logs", ""),
+            log_budget_chars,
+            context_lines=log_error_context_lines,
+        )
+        history_ctx = format_history_context(state.get("run_history", []), max_history_rounds)
         result = await analyzer.diagnose(
             state.get("incident_summary", ""),
-            state.get("raw_logs", ""),
+            prepared_logs,
             triage,
+            history_context=history_ctx,
         )
         trace = AIMessage(
             content=f"[Diagnose] risk={result.risk_level} | action={result.proposed_action}"
         )
+        merged_usage = add_usage_dicts(
+            state.get("run_token_usage"),
+            result.llm_usage.model_dump(),
+        )
         return {
             "messages": [trace],
+            "log_truncated": state.get("log_truncated", False) or truncated,
             "suspected_root_cause": result.suspected_root_cause,
             "evidence": result.evidence,
             "remediation_plan": result.remediation_plan,
             "risk_level": result.risk_level,
             "proposed_action": result.proposed_action,
+            "run_token_usage": merged_usage,
         }
 
     def _route_after_diagnose(state: IncidentState) -> str:
@@ -347,16 +425,44 @@ def build_incident_graph(
 
         if risk == "low":
             exec_result = f"低风险故障，跳过高危变更审批，已记录动作：{action}。"
+            effective_decision = "skipped"
         elif decision == "approved":
             exec_result = (
                 f"值班工程师已批准（备注：{comment or '无'}），"
                 f"已模拟执行止血动作：{action}。"
             )
+            effective_decision = "approved"
         else:
             exec_result = (
                 f"值班工程师已拒绝执行高危动作（备注：{comment or '无'}），"
                 f"未对线上做任何变更（原拟定动作：{action}）。"
             )
+            effective_decision = "rejected"
+
+        prior_history = list(state.get("run_history", []))
+        last_index = int(prior_history[-1].get("round_index", 0)) if prior_history else 0
+        summary_entry = RoundSummary(
+            round_index=last_index + 1,
+            incident_summary=state.get("incident_summary", ""),
+            severity=state.get("severity", ""),
+            category=state.get("category", ""),
+            suspected_root_cause=state.get("suspected_root_cause", ""),
+            remediation_plan=state.get("remediation_plan", ""),
+            risk_level=risk,
+            approval_decision=effective_decision,
+            execution_result=exec_result,
+        ).model_dump()
+        keep_limit = max(max_history_rounds, 10)
+        next_history = (prior_history + [summary_entry])[-keep_limit:]
+
+        context_notes: list[str] = []
+        if state.get("log_truncated"):
+            context_notes.append("超长日志已按“开头 + 中间异常上下文 + 末尾堆栈”智能截取")
+        if prior_history:
+            context_notes.append(f"已参考同会话前 {len(prior_history)} 轮排查结论")
+        note_line = (
+            f"- **上下文处理**：{'；'.join(context_notes)}\n" if context_notes else ""
+        )
 
         evidence_lines = "\n".join(f"- `{item}`" for item in state.get("evidence", []))
         symptom_lines = "\n".join(f"- {item}" for item in state.get("key_symptoms", []))
@@ -364,7 +470,8 @@ def build_incident_graph(
             f"## 故障根因分析报告\n\n"
             f"- **故障摘要**：{state.get('incident_summary', '')}\n"
             f"- **严重程度 / 分类**：{state.get('severity', '')} / {state.get('category', '')}\n"
-            f"- **风险定级**：{risk}\n\n"
+            f"- **风险定级**：{risk}\n"
+            f"{note_line}\n"
             f"### 关键异常现象\n{symptom_lines or '- (无)'}\n\n"
             f"### 根因定位\n{state.get('suspected_root_cause', '')}\n\n"
             f"### 日志证据\n{evidence_lines or '- (无)'}\n\n"
@@ -372,9 +479,10 @@ def build_incident_graph(
             f"### 最终执行结论\n{exec_result}\n"
         )
         return {
-            "messages": [AIMessage(content="[Report] 故障分析报告已生成。")],
+            "messages": [AIMessage(content=f"[Report] 第 {last_index + 1} 轮故障分析报告已生成。")],
             "execution_result": exec_result,
             "final_report": report,
+            "run_history": next_history,
         }
 
     workflow = StateGraph(IncidentState)

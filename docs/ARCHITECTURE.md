@@ -25,7 +25,7 @@ flowchart TD
 
 | 期数 | 核心建设内容 | 验收标准 | 覆盖的实习 JD 关键词 |
 | :--- | :--- | :--- | :--- |
-| **第 1 期（已完成）** | FastAPI + SSE + LangGraph 单图 + SQLite Checkpointer + 会话隔离 & 并发锁 + HITL `interrupt()` | 7 个 Mock 单测全绿；杀掉重启 uvicorn 后待审批会话照常恢复 | `FastAPI`、`SSE`、`LangGraph`、`Checkpoint`、`Session 隔离`、`HITL` |
+| **第 1 期（已完成）** | FastAPI + SSE + LangGraph 单图 + SQLite Checkpointer + 会话隔离 & 并发锁 + HITL `interrupt()`；已补齐**三段式智能日志截取**、**同会话多轮追问 (`run_history`)** 与 **`TokenUsage`/`cached_tokens` 统计** | 7+ 个 Mock 单测全绿；杀掉重启 uvicorn 后待审批会话照常恢复 | `FastAPI`、`SSE`、`LangGraph`、`Checkpoint`、`Session 隔离`、`HITL`、`Context Engineering` |
 | **第 2 期** | 升级多 Agent（Supervisor + Log + Code + Critic）；将 `mini-research-agent` 改造成 **Code MCP Server**；装 Docker 后接 PostgreSQL + Redis Streams 断线续流 | 多个子 Agent 在独立上下文并行查证，日志分析与源码定位能交叉引用；页面刷新 SSE 不丢帧 | `Multi-Agent`、`MCP`、`PostgreSQL Checkpointer`、`Redis Streams` |
 | **第 3 期** | 运维文档/历史故障 **Agentic RAG**（`pgvector` + BM25 混合检索 + Rerank + 引用溯源）；**Docker 日志分析安全沙箱**（无外网、限内存超时）；上下文压缩与长期记忆回流 | 大日志文件由沙箱跑 Python 统计，不撑爆上下文；每条根因必须附带可点击核验的日志/文档出处 | `Agentic RAG`、`pgvector`、`BM25`、`Rerank`、`Docker 沙箱`、`Memory`、`Compaction` |
 | **第 4 期** | 接入 **Langfuse** 观测；构建 **40~60 条真实故障 Eval 数据集**，对比“单 Agent 基线 vs Multi-Agent + 混合 RAG + 沙箱 + Critic”量化指标 | 产出带真实实验数据的评估报告，形成简历上的硬核量化战绩 | `Langfuse`、`OpenTelemetry`、`Eval`、`Prompt Cache` |

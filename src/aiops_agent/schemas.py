@@ -22,13 +22,38 @@ class SessionInfo(BaseModel):
     owner_id: str
     title: str
     status: SessionStatus
+    last_run_id: str | None = None
     created_at: str
     updated_at: str
 
 
+class TokenUsage(BaseModel):
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.completion_tokens
+
+
+class RoundSummary(BaseModel):
+    """单轮排查的精炼结构化记录（跨轮追问时保留关键结论，避免反复存旧日志）。"""
+
+    round_index: int
+    incident_summary: str
+    severity: str
+    category: str
+    suspected_root_cause: str
+    remediation_plan: str
+    risk_level: str
+    approval_decision: str = ""
+    execution_result: str = ""
+
+
 class RunIncidentRequest(BaseModel):
     incident_summary: str = Field(min_length=1, max_length=500)
-    raw_logs: str = Field(min_length=1, max_length=30_000)
+    raw_logs: str = Field(default="", max_length=200_000)
 
 
 class ApprovalRequest(BaseModel):
@@ -51,6 +76,7 @@ class TriageResult(BaseModel):
     severity: Literal["P0", "P1", "P2", "P3"]
     category: str
     key_symptoms: list[str]
+    llm_usage: TokenUsage = Field(default_factory=TokenUsage)
 
 
 class DiagnosisResult(BaseModel):
@@ -59,6 +85,7 @@ class DiagnosisResult(BaseModel):
     remediation_plan: str
     risk_level: RiskLevel
     proposed_action: str
+    llm_usage: TokenUsage = Field(default_factory=TokenUsage)
 
 
 # ==============================================================================
@@ -95,6 +122,7 @@ class RunFinishedEvent(BaseModel):
     status: Literal["completed", "awaiting_approval"]
     final_report: str | None = None
     duration_ms: float
+    usage: TokenUsage | None = None
 
 
 class RunErrorEvent(BaseModel):

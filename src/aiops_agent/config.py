@@ -26,16 +26,49 @@ class AppSettings(BaseSettings):
     llm_timeout_seconds: float = Field(default=60.0, gt=0.0, alias="LLM_TIMEOUT_SECONDS")
     use_mock_llm: bool = Field(default=False, alias="USE_MOCK_LLM")
 
-    # 持久化后端：第 1 期默认本地 sqlite，第 2/3 期装好 Docker 后改 postgres
+    # 持久化与协调后端：第 1 期默认本地 sqlite/memory，第 2 期接 PG + Redis
     checkpoint_backend: Literal["sqlite", "postgres"] = Field(
         default="sqlite",
         alias="CHECKPOINT_BACKEND",
+    )
+    session_backend: Literal["sqlite", "postgres"] = Field(
+        default="sqlite",
+        alias="SESSION_BACKEND",
+    )
+    lock_backend: Literal["memory", "redis"] = Field(
+        default="memory",
+        alias="LOCK_BACKEND",
+    )
+    stream_backend: Literal["memory", "redis"] = Field(
+        default="memory",
+        alias="STREAM_BACKEND",
     )
     sqlite_db_path: Path = Field(default=Path("data/checkpoints.db"), alias="SQLITE_DB_PATH")
     session_db_path: Path = Field(default=Path("data/sessions.db"), alias="SESSION_DB_PATH")
     database_url: str = Field(
         default="postgresql://aiops:aiops@localhost:5432/aiops",
         alias="DATABASE_URL",
+    )
+    redis_url: str = Field(default="redis://localhost:6379/0", alias="REDIS_URL")
+    lock_ttl_seconds: int = Field(default=120, ge=10, le=3600, alias="LOCK_TTL_SECONDS")
+    stream_ttl_seconds: int = Field(default=3600, ge=60, le=86400, alias="STREAM_TTL_SECONDS")
+    stream_max_len: int = Field(default=1000, ge=50, le=10000, alias="STREAM_MAX_LEN")
+    stream_block_ms: int = Field(default=15000, ge=100, le=60000, alias="STREAM_BLOCK_MS")
+    pg_pool_min_size: int = Field(default=1, ge=1, le=20, alias="PG_POOL_MIN_SIZE")
+    pg_pool_max_size: int = Field(default=10, ge=1, le=50, alias="PG_POOL_MAX_SIZE")
+
+    # 上下文管理与日志预算配置
+    max_input_log_chars: int = Field(
+        default=30_000, ge=1_000, le=200_000, alias="MAX_INPUT_LOG_CHARS"
+    )
+    llm_log_budget_chars: int = Field(
+        default=8_000, ge=500, le=50_000, alias="LLM_LOG_BUDGET_CHARS"
+    )
+    log_error_context_lines: int = Field(
+        default=2, ge=0, le=10, alias="LOG_ERROR_CONTEXT_LINES"
+    )
+    max_history_rounds: int = Field(
+        default=3, ge=0, le=10, alias="MAX_HISTORY_ROUNDS"
     )
 
     # Web 服务配置

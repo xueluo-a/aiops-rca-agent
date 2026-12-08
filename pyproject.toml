@@ -20,6 +20,14 @@ postgres = [
     "langgraph-checkpoint-postgres>=2.0.0",
     "psycopg[binary,pool]>=3.2.0",
 ]
+redis = [
+    "redis>=5.2.0",
+]
+infra = [
+    "langgraph-checkpoint-postgres>=2.0.0",
+    "psycopg[binary,pool]>=3.2.0",
+    "redis>=5.2.0",
+]
 
 [project.scripts]
 aiops-api = "aiops_agent.api:main"

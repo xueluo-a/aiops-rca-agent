@@ -1,19 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 import uuid
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException, status
+from fastapi import FastAPI, Header, HTTPException, Query, status
 from fastapi.responses import FileResponse, StreamingResponse
 from langgraph.types import Command
 
-from aiops_agent.checkpointer import open_checkpointer
+from aiops_agent.checkpointer import configure_windows_event_loop, open_checkpointer
 from aiops_agent.config import AppSettings
 from aiops_agent.graph import (
     IncidentAnalyzer,
@@ -23,6 +24,7 @@ from aiops_agent.graph import (
     extract_pending_interrupt,
     make_thread_config,
 )
+from aiops_agent.locks import LockLease, open_lock_backend
 from aiops_agent.schemas import (
     ApprovalRequest,
     ApprovalRequiredEvent,
@@ -34,20 +36,34 @@ from aiops_agent.schemas import (
     RunStartedEvent,
     SessionInfo,
     SessionStateResponse,
-    SSEEvent,
+    TokenUsage,
 )
 from aiops_agent.sessions import (
     SessionBusyError,
     SessionForbiddenError,
     SessionManager,
     SessionNotFoundError,
+    SessionStateError,
+    open_session_manager,
+)
+from aiops_agent.streams import (
+    RunStreamStore,
+    StreamRecord,
+    open_stream_store,
+    validate_stream_seq,
 )
 
 STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
 
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
 
-def _format_sse(event: SSEEvent) -> str:
-    return f"event: {event.type}\ndata: {event.model_dump_json()}\n\n"
+
+def _format_sse_record(record: StreamRecord) -> str:
+    return f"id: {record.seq}\nevent: {record.event_type}\ndata: {record.data_json}\n\n"
 
 
 def _get_user_id(x_user_id: str = Header(default="demo-user", alias="X-User-Id")) -> str:
@@ -74,7 +90,11 @@ def _sanitize_state(values: dict[str, Any]) -> dict[str, Any]:
 
 def _summarize_node_output(node_name: str, payload: dict[str, Any]) -> str:
     if node_name == "triage_node":
-        return f"分诊完成：{payload.get('severity', '')} - {payload.get('category', '')}"
+        trunc_note = "（日志已智能截取）" if payload.get("log_truncated") else ""
+        return (
+            f"分诊完成：{payload.get('severity', '')} - "
+            f"{payload.get('category', '')}{trunc_note}"
+        )
     if node_name == "diagnose_node":
         return f"根因分析完成：风险定级 {payload.get('risk_level', '')}"
     if node_name == "approval_node":
@@ -89,7 +109,7 @@ def _map_session_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     if isinstance(exc, SessionForbiddenError):
         return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
-    if isinstance(exc, SessionBusyError):
+    if isinstance(exc, (SessionBusyError, SessionStateError)):
         return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     return HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
 
@@ -103,9 +123,6 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        session_mgr = SessionManager(resolved_settings.session_db_path)
-        await session_mgr.initialize()
-
         active_analyzer: IncidentAnalyzer
         owns_analyzer = analyzer is None
         if analyzer is not None:
@@ -115,46 +132,76 @@ def create_app(
         else:
             active_analyzer = OpenAIIncidentAnalyzer(resolved_settings)
 
-        async with open_checkpointer(resolved_settings) as checkpointer:
-            graph = build_incident_graph(active_analyzer, checkpointer)
-            app.state.settings = resolved_settings
-            app.state.sessions = session_mgr
-            app.state.analyzer = active_analyzer
-            app.state.graph = graph
-            try:
-                yield
-            finally:
-                if owns_analyzer:
-                    await active_analyzer.aclose()
-                await session_mgr.close()
+        try:
+            async with (
+                open_lock_backend(resolved_settings) as lock_backend,
+                open_stream_store(resolved_settings) as stream_store,
+                open_session_manager(resolved_settings, lock_backend) as session_mgr,
+                open_checkpointer(resolved_settings) as checkpointer,
+            ):
+                graph = build_incident_graph(
+                    active_analyzer,
+                    checkpointer,
+                    log_budget_chars=resolved_settings.llm_log_budget_chars,
+                    log_error_context_lines=resolved_settings.log_error_context_lines,
+                    max_history_rounds=resolved_settings.max_history_rounds,
+                )
+                app.state.settings = resolved_settings
+                app.state.locks = lock_backend
+                app.state.streams = stream_store
+                app.state.sessions = session_mgr
+                app.state.analyzer = active_analyzer
+                app.state.graph = graph
+                app.state.bg_tasks = set()
+                try:
+                    yield
+                finally:
+                    pending_tasks = list(app.state.bg_tasks)
+                    for task in pending_tasks:
+                        task.cancel()
+                    if pending_tasks:
+                        await asyncio.gather(*pending_tasks, return_exceptions=True)
+        finally:
+            if owns_analyzer:
+                await active_analyzer.aclose()
 
     app = FastAPI(
-        title="AIOps Multi-Agent RCA Platform (Phase 1)",
-        version="0.1.0",
+        title="AIOps Multi-Agent RCA Platform (Phase 2A)",
+        version="0.2.0",
         lifespan=lifespan,
     )
 
-    async def _stream_graph_execution(
+    async def _run_graph_producer(
         *,
         session_id: str,
+        run_id: str,
         graph_input: Any,
         mode: str,
-    ) -> AsyncGenerator[str, None]:
-        """在后台单会话锁保护下运行 LangGraph，并实时输出 SSE 事件流。"""
+        lease: LockLease,
+    ) -> None:
+        """后台独立运行的图执行生产者：将节点事件写入流存储，与 HTTP SSE 消费者彻底解耦。"""
         sessions: SessionManager = app.state.sessions
+        streams: RunStreamStore = app.state.streams
         graph = app.state.graph
         config = make_thread_config(session_id)
-        run_id = uuid.uuid4().hex[:10]
         start_ts = time.perf_counter()
         completed_cleanly = False
+        lease_released = False
+
+        async def _release_once() -> None:
+            nonlocal lease_released
+            if not lease_released:
+                lease_released = True
+                await sessions.release_lock(lease)
 
         try:
-            yield _format_sse(
+            await streams.publish(
+                run_id,
                 RunStartedEvent(
                     session_id=session_id,
                     run_id=run_id,
                     mode="resume" if mode == "resume" else "start",
-                )
+                ),
             )
 
             async for update in graph.astream(graph_input, config, stream_mode="updates"):
@@ -166,67 +213,95 @@ def create_app(
                     safe_payload = _sanitize_state(
                         node_payload if isinstance(node_payload, dict) else {"value": node_payload}
                     )
-                    yield _format_sse(
+                    await streams.publish(
+                        run_id,
                         NodeFinishedEvent(
                             node=str(node_name),
                             summary=_summarize_node_output(str(node_name), safe_payload),
                             payload=safe_payload,
-                        )
+                        ),
                     )
 
             snapshot = await graph.aget_state(config)
             duration_ms = round((time.perf_counter() - start_ts) * 1000, 1)
             pending = extract_pending_interrupt(snapshot)
+            raw_usage = snapshot.values.get("run_token_usage") if snapshot.values else None
+            usage_obj = TokenUsage(**raw_usage) if isinstance(raw_usage, dict) else None
 
             if pending is not None:
+                # 先更新状态并释放锁，再发终结事件，消除客户端收到结束帧后立刻重发触发 409 的竞态
                 await sessions.update_status(session_id, "awaiting_approval")
+                await _release_once()
                 completed_cleanly = True
-                yield _format_sse(
+                await streams.publish(
+                    run_id,
                     ApprovalRequiredEvent(
                         session_id=session_id,
                         proposed_action=str(pending.get("proposed_action", "")),
                         risk_level=pending.get("risk_level", "high"),
                         remediation_plan=str(pending.get("remediation_plan", "")),
                         suspected_root_cause=str(pending.get("suspected_root_cause", "")),
-                    )
+                    ),
                 )
-                yield _format_sse(
+                await streams.publish(
+                    run_id,
                     RunFinishedEvent(
                         session_id=session_id,
                         status="awaiting_approval",
                         final_report=None,
                         duration_ms=duration_ms,
-                    )
+                        usage=usage_obj,
+                    ),
+                    is_terminal=True,
                 )
                 return
 
             final_report = str(snapshot.values.get("final_report", ""))
             await sessions.update_status(session_id, "completed")
+            await _release_once()
             completed_cleanly = True
-            yield _format_sse(
+            await streams.publish(
+                run_id,
                 RunFinishedEvent(
                     session_id=session_id,
                     status="completed",
                     final_report=final_report,
                     duration_ms=duration_ms,
-                )
+                    usage=usage_obj,
+                ),
+                is_terminal=True,
             )
 
         except Exception as exc:
             await sessions.update_status(session_id, "failed")
+            await _release_once()
             completed_cleanly = True
-            yield _format_sse(
-                RunErrorEvent(session_id=session_id, error=f"{type(exc).__name__}: {exc}")
+            await streams.publish(
+                run_id,
+                RunErrorEvent(session_id=session_id, error=f"{type(exc).__name__}: {exc}"),
+                is_terminal=True,
             )
         finally:
             if not completed_cleanly:
-                # 若流被客户端取消或异常提前结束，避免会话卡死在 'running' 状态
                 fallback_status = "awaiting_approval" if mode == "resume" else "failed"
-                try:
+                with suppress(Exception):
                     await asyncio.shield(sessions.update_status(session_id, fallback_status))
-                except Exception:
-                    pass
-            sessions.release_lock(session_id)
+            if not lease_released:
+                with suppress(Exception):
+                    await asyncio.shield(_release_once())
+
+    async def _consume_run_stream(
+        run_id: str,
+        *,
+        after_seq: str = "0-0",
+    ) -> AsyncGenerator[str, None]:
+        """SSE 消费者：按游标订阅事件流，支持历史补帧与断线重连。"""
+        streams: RunStreamStore = app.state.streams
+        async for record in streams.read_events(run_id, after_seq=after_seq):
+            if record is None:
+                yield ": keepalive\n\n"
+            else:
+                yield _format_sse_record(record)
 
     @app.get("/")
     async def index() -> FileResponse:
@@ -238,6 +313,9 @@ def create_app(
         return {
             "status": "ok",
             "checkpoint_backend": cfg.checkpoint_backend,
+            "session_backend": cfg.session_backend,
+            "lock_backend": cfg.lock_backend,
+            "stream_backend": cfg.stream_backend,
             "model": cfg.llm_model,
             "mock_mode": cfg.use_mock_llm or isinstance(app.state.analyzer, RuleBasedMockAnalyzer),
         }
@@ -281,6 +359,7 @@ def create_app(
         x_user_id: str = Header(default="demo-user", alias="X-User-Id"),
     ) -> StreamingResponse:
         sessions: SessionManager = app.state.sessions
+        streams: RunStreamStore = app.state.streams
         cfg: AppSettings = app.state.settings
         owner_id = _get_user_id(x_user_id)
 
@@ -290,9 +369,10 @@ def create_app(
             raise _map_session_error(exc) from exc
 
         if info.status == "awaiting_approval":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Session is awaiting human approval. Call /approve/stream first.",
+            raise _map_session_error(
+                SessionStateError(
+                    "Session is awaiting human approval. Call /approve/stream first."
+                )
             )
 
         is_mock = cfg.use_mock_llm or isinstance(app.state.analyzer, RuleBasedMockAnalyzer)
@@ -302,32 +382,88 @@ def create_app(
                 detail="Missing LLM_API_KEY in .env (or set USE_MOCK_LLM=true for local demo).",
             )
 
+        if len(body.raw_logs) > cfg.max_input_log_chars:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"raw_logs length ({len(body.raw_logs)}) exceeds "
+                    f"MAX_INPUT_LOG_CHARS ({cfg.max_input_log_chars})."
+                ),
+            )
+
         try:
-            await sessions.try_acquire_lock(session_id)
+            lease = await sessions.try_acquire_lock(session_id)
         except SessionBusyError as exc:
             raise _map_session_error(exc) from exc
 
+        task_started = False
         try:
-            await sessions.update_status(session_id, "running")
-            stream = _stream_graph_execution(
-                session_id=session_id,
-                graph_input={
-                    "incident_summary": body.incident_summary,
-                    "raw_logs": body.raw_logs,
+            # 抢锁后二次复核会话状态（Double-Check），防极小窗口 TOCTOU 竞态
+            latest = await sessions.get_owned_session(session_id, owner_id)
+            if latest.status == "awaiting_approval":
+                raise SessionStateError(
+                    "Session is awaiting human approval. Call /approve/stream first."
+                )
+
+            existing_snapshot = await app.state.graph.aget_state(make_thread_config(session_id))
+            existing_values = existing_snapshot.values or {}
+            if body.raw_logs.strip():
+                effective_logs = body.raw_logs
+            elif existing_values.get("raw_logs"):
+                # 同一会话第 2 轮起允许只填追问摘要，自动沿用上一轮日志上下文
+                effective_logs = str(existing_values["raw_logs"])
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="First run in a session requires non-empty raw_logs.",
+                )
+
+            run_id = f"run_{uuid.uuid4().hex[:12]}"
+            await streams.set_meta(run_id, session_id=session_id, owner_id=owner_id)
+            await sessions.update_status(session_id, "running", last_run_id=run_id)
+
+            # 新一轮启动时显式清零上轮审批与报告残留，同时保留 run_history / messages
+            graph_input = {
+                "incident_summary": body.incident_summary,
+                "raw_logs": effective_logs,
+                "approval_decision": "",
+                "approval_comment": "",
+                "execution_result": "",
+                "final_report": "",
+                "log_truncated": False,
+                "run_token_usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cached_tokens": 0,
                 },
-                mode="start",
+            }
+
+            task = asyncio.create_task(
+                _run_graph_producer(
+                    session_id=session_id,
+                    run_id=run_id,
+                    graph_input=graph_input,
+                    mode="start",
+                    lease=lease,
+                ),
+                name=f"producer-{run_id}",
             )
+            task_started = True
+            app.state.bg_tasks.add(task)
+            task.add_done_callback(app.state.bg_tasks.discard)
+
             return StreamingResponse(
-                stream,
+                _consume_run_stream(run_id, after_seq="0-0"),
                 media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",
-                },
+                headers={**_SSE_HEADERS, "X-Run-Id": run_id},
             )
-        except Exception:
-            sessions.release_lock(session_id)
+        except (SessionNotFoundError, SessionForbiddenError, SessionStateError) as exc:
+            if not task_started:
+                await sessions.release_lock(lease)
+            raise _map_session_error(exc) from exc
+        except BaseException:
+            if not task_started:
+                await sessions.release_lock(lease)
             raise
 
     @app.post("/api/v1/sessions/{session_id}/approve/stream")
@@ -337,6 +473,7 @@ def create_app(
         x_user_id: str = Header(default="demo-user", alias="X-User-Id"),
     ) -> StreamingResponse:
         sessions: SessionManager = app.state.sessions
+        streams: RunStreamStore = app.state.streams
         graph = app.state.graph
         owner_id = _get_user_id(x_user_id)
 
@@ -346,47 +483,108 @@ def create_app(
             raise _map_session_error(exc) from exc
 
         if info.status != "awaiting_approval":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Session status is '{info.status}', not 'awaiting_approval'.",
+            raise _map_session_error(
+                SessionStateError(
+                    f"Session status is '{info.status}', not 'awaiting_approval'."
+                )
             )
 
         try:
-            await sessions.try_acquire_lock(session_id)
+            lease = await sessions.try_acquire_lock(session_id)
         except SessionBusyError as exc:
             raise _map_session_error(exc) from exc
 
+        task_started = False
         try:
-            snapshot = await graph.aget_state(make_thread_config(session_id))
-            if extract_pending_interrupt(snapshot) is None:
-                sessions.release_lock(session_id)
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="No pending interrupt checkpoint found for this session.",
+            latest = await sessions.get_owned_session(session_id, owner_id)
+            if latest.status != "awaiting_approval":
+                raise SessionStateError(
+                    f"Session status is '{latest.status}', not 'awaiting_approval'."
                 )
 
-            await sessions.update_status(session_id, "running")
-            stream = _stream_graph_execution(
-                session_id=session_id,
-                graph_input=Command(
-                    resume={"decision": body.decision, "comment": body.comment}
+            snapshot = await graph.aget_state(make_thread_config(session_id))
+            if extract_pending_interrupt(snapshot) is None:
+                raise SessionStateError(
+                    "No pending interrupt checkpoint found for this session."
+                )
+
+            run_id = f"run_{uuid.uuid4().hex[:12]}"
+            await streams.set_meta(run_id, session_id=session_id, owner_id=owner_id)
+            await sessions.update_status(session_id, "running", last_run_id=run_id)
+
+            task = asyncio.create_task(
+                _run_graph_producer(
+                    session_id=session_id,
+                    run_id=run_id,
+                    graph_input=Command(
+                        resume={"decision": body.decision, "comment": body.comment}
+                    ),
+                    mode="resume",
+                    lease=lease,
                 ),
-                mode="resume",
+                name=f"producer-{run_id}",
             )
+            task_started = True
+            app.state.bg_tasks.add(task)
+            task.add_done_callback(app.state.bg_tasks.discard)
+
             return StreamingResponse(
-                stream,
+                _consume_run_stream(run_id, after_seq="0-0"),
                 media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",
-                },
+                headers={**_SSE_HEADERS, "X-Run-Id": run_id},
             )
-        except HTTPException:
-            raise
+        except (SessionNotFoundError, SessionForbiddenError, SessionStateError) as exc:
+            if not task_started:
+                await sessions.release_lock(lease)
+            raise _map_session_error(exc) from exc
         except Exception:
-            sessions.release_lock(session_id)
+            if not task_started:
+                await sessions.release_lock(lease)
             raise
+
+    @app.get("/api/v1/sessions/{session_id}/runs/{run_id}/events")
+    async def resume_run_events(
+        session_id: str,
+        run_id: str,
+        after_seq: str | None = Query(default=None),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+        x_user_id: str = Header(default="demo-user", alias="X-User-Id"),
+    ) -> StreamingResponse:
+        sessions: SessionManager = app.state.sessions
+        streams: RunStreamStore = app.state.streams
+        owner_id = _get_user_id(x_user_id)
+
+        raw_cursor = (
+            after_seq
+            if after_seq is not None
+            else (last_event_id if last_event_id is not None else "0-0")
+        )
+        try:
+            cursor = validate_stream_seq(raw_cursor)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        try:
+            await sessions.get_owned_session(session_id, owner_id)
+        except (SessionNotFoundError, SessionForbiddenError) as exc:
+            raise _map_session_error(exc) from exc
+
+        meta = await streams.get_meta(run_id)
+        if (
+            meta is None
+            or meta.get("session_id") != session_id
+            or meta.get("owner_id") != owner_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Run '{run_id}' not found for session '{session_id}'.",
+            )
+
+        return StreamingResponse(
+            _consume_run_stream(run_id, after_seq=cursor),
+            media_type="text/event-stream",
+            headers={**_SSE_HEADERS, "X-Run-Id": run_id},
+        )
 
     return app
 
@@ -395,12 +593,19 @@ app = create_app()
 
 
 def main() -> None:
+    configure_windows_event_loop()
     settings = AppSettings()
+    loop_setting: Any = (
+        "aiops_agent.checkpointer:make_selector_event_loop"
+        if sys.platform == "win32"
+        else "asyncio"
+    )
     uvicorn.run(
         "aiops_agent.api:app",
         host=settings.app_host,
         port=settings.app_port,
         reload=False,
+        loop=loop_setting,
     )
 
 
