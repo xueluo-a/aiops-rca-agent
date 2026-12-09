@@ -71,6 +71,29 @@ class AppSettings(BaseSettings):
         default=3, ge=0, le=10, alias="MAX_HISTORY_ROUNDS"
     )
 
+    # Code MCP 代码核验配置（第 2B 期：跨进程挂载 mini-research-agent MCP Server）
+    code_mcp_enabled: bool = Field(default=False, alias="CODE_MCP_ENABLED")
+    code_mcp_server_dir: Path = Field(
+        default=Path("../mini-research-agent"),
+        alias="CODE_MCP_SERVER_DIR",
+    )
+    code_mcp_workspace: Path = Field(
+        default=Path("samples/demo_order_repo"),
+        alias="CODE_MCP_WORKSPACE",
+    )
+    code_mcp_timeout_seconds: float = Field(
+        default=15.0,
+        gt=0.0,
+        le=120.0,
+        alias="CODE_MCP_TIMEOUT_SECONDS",
+    )
+    code_mcp_max_calls: int = Field(
+        default=4,
+        ge=1,
+        le=10,
+        alias="CODE_MCP_MAX_CALLS",
+    )
+
     # Web 服务配置
     app_host: str = Field(default="127.0.0.1", alias="APP_HOST")
     app_port: int = Field(default=8000, ge=1, le=65535, alias="APP_PORT")

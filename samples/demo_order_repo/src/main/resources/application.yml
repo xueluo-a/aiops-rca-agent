@@ -1,0 +1,11 @@
+spring:
+  application:
+    name: order-service
+  datasource:
+    url: jdbc:postgresql://db.internal:5432/order_prod
+    hikari:
+      pool-name: HikariPool-1
+      maximum-pool-size: 20
+      minimum-idle: 5
+      connection-timeout: 30000
+      leak-detection-threshold: 15000

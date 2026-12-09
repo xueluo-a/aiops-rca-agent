@@ -203,3 +203,14 @@ def add_usage_dicts(left: dict[str, int] | None, right: dict[str, int] | None) -
         ),
         "cached_tokens": int(base.get("cached_tokens", 0)) + int(delta.get("cached_tokens", 0)),
     }
+
+
+def reduce_usage_dicts(left: dict[str, int] | None, right: dict[str, int] | None) -> dict[str, int]:
+    """LangGraph 并发安全 Reducer：并行上报 Token 时累加，新轮次传 __reset__ 清零。"""
+    if right and right.get("__reset__"):
+        return {
+            "prompt_tokens": int(right.get("prompt_tokens", 0)),
+            "completion_tokens": int(right.get("completion_tokens", 0)),
+            "cached_tokens": int(right.get("cached_tokens", 0)),
+        }
+    return add_usage_dicts(left, right)

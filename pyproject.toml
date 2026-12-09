@@ -1,7 +1,7 @@
 [project]
 name = "aiops-rca-agent"
-version = "0.1.0"
-description = "AIOps Multi-Agent Root Cause Analysis Platform (Phase 1 MVP)"
+version = "0.3.0"
+description = "AIOps Multi-Agent Root Cause Analysis Platform (Phase 2B: Multi-Agent + Code MCP)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -9,6 +9,7 @@ dependencies = [
     "fastapi>=0.115.0",
     "langgraph>=0.3.0",
     "langgraph-checkpoint-sqlite>=2.0.0",
+    "mcp>=2.0.0,<3.0.0",
     "openai>=1.68.0",
     "pydantic>=2.10.0",
     "pydantic-settings>=2.8.0",

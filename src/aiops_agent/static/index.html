@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AIOps RCA Multi-Agent (Phase 2A)</title>
+  <title>AIOps RCA Multi-Agent (Phase 2B)</title>
   <style>
     :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #e2e8f0; --muted: #94a3b8; --blue: #38bdf8; --green: #34d399; --amber: #fbbf24; --red: #f87171; }
     * { box-sizing: border-box; }
@@ -88,6 +88,7 @@
 
 <script>
 const HIGH_LOG = `2026-12-05 14:12:03.219 ERROR 18420 --- [http-nio-8080-exec-42] o.h.engine.jdbc.spi.SqlExceptionHelper : HikariPool-1 - Connection is not available, request timed out after 30000ms.
+\tat com.order.service.OrderReportService.exportDailyOrders(OrderReportService.java:94)
 2026-12-05 14:12:04.015 WARN  18420 --- [report-worker-3] c.order.dao.OrderSlowSqlMonitor : Slow query detected (duration=28450ms): SELECT * FROM t_order_detail WHERE create_time >= '2026-11-01'
 2026-12-05 14:12:04.889 ERROR 18420 --- [http-nio-8080-exec-48] c.a.order.controller.OrderController : Active connections=20/20, idle=0, pendingThreads=64 -> HTTP 503`;
 
@@ -145,7 +146,7 @@ async function loadHealth() {
     const res = await fetch("/health");
     const h = await res.json();
     document.getElementById("infraBadge").textContent =
-      `ckpt=${h.checkpoint_backend} | sess=${h.session_backend} | lock=${h.lock_backend} | stream=${h.stream_backend}`;
+      `ckpt=${h.checkpoint_backend} | sess=${h.session_backend} | lock=${h.lock_backend} | stream=${h.stream_backend} | mcp=${h.code_mcp_enabled ? "on" : "off"}`;
   } catch {
     document.getElementById("infraBadge").textContent = "后端状态未知";
   }

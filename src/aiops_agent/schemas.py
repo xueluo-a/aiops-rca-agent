@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 SessionStatus = Literal["idle", "running", "awaiting_approval", "completed", "failed"]
 RiskLevel = Literal["low", "high"]
+VerificationStatus = Literal["corroborated", "log_only", "needs_more_evidence"]
 
 
 # ==============================================================================
@@ -49,6 +50,7 @@ class RoundSummary(BaseModel):
     risk_level: str
     approval_decision: str = ""
     execution_result: str = ""
+    verification_status: str = ""
 
 
 class RunIncidentRequest(BaseModel):
@@ -76,6 +78,25 @@ class TriageResult(BaseModel):
     severity: Literal["P0", "P1", "P2", "P3"]
     category: str
     key_symptoms: list[str]
+    investigation_plan: str = ""
+    search_targets: list[str] = Field(default_factory=list)
+    llm_usage: TokenUsage = Field(default_factory=TokenUsage)
+
+
+class LogFindings(BaseModel):
+    timeline_summary: str
+    key_errors: list[str]
+    suspected_components: list[str]
+    hypothesis: str
+    llm_usage: TokenUsage = Field(default_factory=TokenUsage)
+
+
+class CodeFindings(BaseModel):
+    mcp_enabled: bool = False
+    searched_targets: list[str] = Field(default_factory=list)
+    tool_calls_made: list[str] = Field(default_factory=list)
+    code_evidence: list[str] = Field(default_factory=list)
+    summary: str = ""
     llm_usage: TokenUsage = Field(default_factory=TokenUsage)
 
 
@@ -85,6 +106,8 @@ class DiagnosisResult(BaseModel):
     remediation_plan: str
     risk_level: RiskLevel
     proposed_action: str
+    verification_status: VerificationStatus = "log_only"
+    critic_notes: str = ""
     llm_usage: TokenUsage = Field(default_factory=TokenUsage)
 
 

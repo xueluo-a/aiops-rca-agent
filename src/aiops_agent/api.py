@@ -25,6 +25,7 @@ from aiops_agent.graph import (
     make_thread_config,
 )
 from aiops_agent.locks import LockLease, open_lock_backend
+from aiops_agent.mcp_client import CodeInspector, open_code_inspector
 from aiops_agent.schemas import (
     ApprovalRequest,
     ApprovalRequiredEvent,
@@ -89,14 +90,26 @@ def _sanitize_state(values: dict[str, Any]) -> dict[str, Any]:
 
 
 def _summarize_node_output(node_name: str, payload: dict[str, Any]) -> str:
-    if node_name == "triage_node":
+    if node_name in {"supervisor_node", "triage_node"}:
         trunc_note = "（日志已智能截取）" if payload.get("log_truncated") else ""
+        targets = payload.get("search_targets") or []
+        target_note = f"，检索目标={targets}" if targets else ""
         return (
-            f"分诊完成：{payload.get('severity', '')} - "
-            f"{payload.get('category', '')}{trunc_note}"
+            f"指挥分诊完成：{payload.get('severity', '')} - "
+            f"{payload.get('category', '')}{trunc_note}{target_note}"
         )
-    if node_name == "diagnose_node":
-        return f"根因分析完成：风险定级 {payload.get('risk_level', '')}"
+    if node_name == "log_agent_node":
+        lf = payload.get("log_findings") or {}
+        return f"Log Agent 取证完成：{lf.get('hypothesis', '')}"
+    if node_name == "code_agent_node":
+        cf = payload.get("code_findings") or {}
+        calls = cf.get("tool_calls_made") or []
+        return f"Code Agent 核验完成（MCP 调用 {len(calls)} 次）：{cf.get('summary', '')}"
+    if node_name in {"critic_node", "diagnose_node"}:
+        return (
+            f"Critic 交叉验证完成：status={payload.get('verification_status', '')}，"
+            f"风险定级={payload.get('risk_level', '')}"
+        )
     if node_name == "approval_node":
         return f"人工审批结果：{payload.get('approval_decision', '')}"
     if node_name == "report_node":
@@ -117,8 +130,9 @@ def _map_session_error(exc: Exception) -> HTTPException:
 def create_app(
     settings: AppSettings | None = None,
     analyzer: IncidentAnalyzer | None = None,
+    code_inspector: CodeInspector | None = None,
 ) -> FastAPI:
-    """FastAPI 应用工厂（支持注入测试配置和 Mock 分析器，等价 Spring Boot 测试上下文）。"""
+    """FastAPI 应用工厂（支持注入测试配置、Mock 分析器与 Code MCP Client）。"""
     resolved_settings = settings or AppSettings()
 
     @asynccontextmanager
@@ -132,25 +146,37 @@ def create_app(
         else:
             active_analyzer = OpenAIIncidentAnalyzer(resolved_settings)
 
+        @asynccontextmanager
+        async def _inspector_ctx():
+            if code_inspector is not None:
+                yield code_inspector
+            else:
+                async with open_code_inspector(resolved_settings) as opened:
+                    yield opened
+
         try:
             async with (
                 open_lock_backend(resolved_settings) as lock_backend,
                 open_stream_store(resolved_settings) as stream_store,
                 open_session_manager(resolved_settings, lock_backend) as session_mgr,
                 open_checkpointer(resolved_settings) as checkpointer,
+                _inspector_ctx() as active_inspector,
             ):
                 graph = build_incident_graph(
                     active_analyzer,
                     checkpointer,
+                    code_inspector=active_inspector,
                     log_budget_chars=resolved_settings.llm_log_budget_chars,
                     log_error_context_lines=resolved_settings.log_error_context_lines,
                     max_history_rounds=resolved_settings.max_history_rounds,
+                    code_mcp_max_calls=resolved_settings.code_mcp_max_calls,
                 )
                 app.state.settings = resolved_settings
                 app.state.locks = lock_backend
                 app.state.streams = stream_store
                 app.state.sessions = session_mgr
                 app.state.analyzer = active_analyzer
+                app.state.code_inspector = active_inspector
                 app.state.graph = graph
                 app.state.bg_tasks = set()
                 try:
@@ -166,8 +192,8 @@ def create_app(
                 await active_analyzer.aclose()
 
     app = FastAPI(
-        title="AIOps Multi-Agent RCA Platform (Phase 2A)",
-        version="0.2.0",
+        title="AIOps Multi-Agent RCA Platform (Phase 2B)",
+        version="0.3.0",
         lifespan=lifespan,
     )
 
@@ -316,6 +342,10 @@ def create_app(
             "session_backend": cfg.session_backend,
             "lock_backend": cfg.lock_backend,
             "stream_backend": cfg.stream_backend,
+            "code_mcp_enabled": bool(app.state.code_inspector.enabled),
+            "code_mcp_workspace": str(cfg.code_mcp_workspace)
+            if app.state.code_inspector.enabled
+            else None,
             "model": cfg.llm_model,
             "mock_mode": cfg.use_mock_llm or isinstance(app.state.analyzer, RuleBasedMockAnalyzer),
         }
@@ -422,16 +452,23 @@ def create_app(
             await streams.set_meta(run_id, session_id=session_id, owner_id=owner_id)
             await sessions.update_status(session_id, "running", last_run_id=run_id)
 
-            # 新一轮启动时显式清零上轮审批与报告残留，同时保留 run_history / messages
+            # 新一轮启动时显式清零上轮审批、Multi-Agent 中间态与报告，保留 run_history / messages
             graph_input = {
                 "incident_summary": body.incident_summary,
                 "raw_logs": effective_logs,
+                "investigation_plan": "",
+                "search_targets": [],
+                "log_findings": {},
+                "code_findings": {},
+                "verification_status": "",
+                "critic_notes": "",
                 "approval_decision": "",
                 "approval_comment": "",
                 "execution_result": "",
                 "final_report": "",
                 "log_truncated": False,
                 "run_token_usage": {
+                    "__reset__": 1,
                     "prompt_tokens": 0,
                     "completion_tokens": 0,
                     "cached_tokens": 0,
@@ -593,11 +630,15 @@ app = create_app()
 
 
 def main() -> None:
-    configure_windows_event_loop()
     settings = AppSettings()
+    needs_selector = (
+        settings.checkpoint_backend == "postgres" or settings.session_backend == "postgres"
+    )
+    if needs_selector:
+        configure_windows_event_loop()
     loop_setting: Any = (
         "aiops_agent.checkpointer:make_selector_event_loop"
-        if sys.platform == "win32"
+        if (sys.platform == "win32" and needs_selector)
         else "asyncio"
     )
     uvicorn.run(
