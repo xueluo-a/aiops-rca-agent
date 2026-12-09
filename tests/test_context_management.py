@@ -25,8 +25,10 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> AppSettings:
         SESSION_BACKEND="sqlite",
         LOCK_BACKEND="memory",
         STREAM_BACKEND="memory",
+        MEMORY_BACKEND="sqlite",
         SQLITE_DB_PATH=tmp_path / "checkpoints.db",
         SESSION_DB_PATH=tmp_path / "sessions.db",
+        MEMORY_DB_PATH=tmp_path / "memories.db",
         **overrides,
     )
 

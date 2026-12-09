@@ -94,6 +94,30 @@ class AppSettings(BaseSettings):
         alias="CODE_MCP_MAX_CALLS",
     )
 
+    # Agentic RAG 与长期故障经验记忆配置（第 3A 期）
+    rag_enabled: bool = Field(default=True, alias="RAG_ENABLED")
+    rag_runbooks_dir: Path = Field(default=Path("samples/runbooks"), alias="RAG_RUNBOOKS_DIR")
+    rag_top_k: int = Field(default=3, ge=1, le=10, alias="RAG_TOP_K")
+    rag_rewrite_threshold: float = Field(
+        default=0.35,
+        ge=0.0,
+        le=1.0,
+        alias="RAG_REWRITE_THRESHOLD",
+    )
+    rag_embedding_provider: Literal["local", "openai"] = Field(
+        default="local",
+        alias="RAG_EMBEDDING_PROVIDER",
+    )
+    rag_embedding_model: str = Field(
+        default="text-embedding-v3",
+        alias="RAG_EMBEDDING_MODEL",
+    )
+    memory_backend: Literal["sqlite", "postgres"] = Field(
+        default="sqlite",
+        alias="MEMORY_BACKEND",
+    )
+    memory_db_path: Path = Field(default=Path("data/memories.db"), alias="MEMORY_DB_PATH")
+
     # Web 服务配置
     app_host: str = Field(default="127.0.0.1", alias="APP_HOST")
     app_port: int = Field(default=8000, ge=1, le=65535, alias="APP_PORT")

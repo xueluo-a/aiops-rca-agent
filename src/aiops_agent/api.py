@@ -26,10 +26,13 @@ from aiops_agent.graph import (
 )
 from aiops_agent.locks import LockLease, open_lock_backend
 from aiops_agent.mcp_client import CodeInspector, open_code_inspector
+from aiops_agent.memory import IncidentMemoryStore, open_memory_store
+from aiops_agent.rag import RunbookKnowledgeBase, open_runbook_kb
 from aiops_agent.schemas import (
     ApprovalRequest,
     ApprovalRequiredEvent,
     CreateSessionRequest,
+    IncidentMemoryRecord,
     NodeFinishedEvent,
     RunErrorEvent,
     RunFinishedEvent,
@@ -105,6 +108,12 @@ def _summarize_node_output(node_name: str, payload: dict[str, Any]) -> str:
         cf = payload.get("code_findings") or {}
         calls = cf.get("tool_calls_made") or []
         return f"Code Agent 核验完成（MCP 调用 {len(calls)} 次）：{cf.get('summary', '')}"
+    if node_name == "runbook_agent_node":
+        rf = payload.get("runbook_findings") or {}
+        cites = rf.get("citations") or []
+        rw = "（触发查询改写）" if rf.get("rewritten") else ""
+        summary = rf.get("guidance_summary", "")
+        return f"Runbook Agent 检索完成{rw}（引用 {len(cites)} 条）：{summary}"
     if node_name in {"critic_node", "diagnose_node"}:
         return (
             f"Critic 交叉验证完成：status={payload.get('verification_status', '')}，"
@@ -131,8 +140,10 @@ def create_app(
     settings: AppSettings | None = None,
     analyzer: IncidentAnalyzer | None = None,
     code_inspector: CodeInspector | None = None,
+    runbook_kb: RunbookKnowledgeBase | None = None,
+    memory_store: IncidentMemoryStore | None = None,
 ) -> FastAPI:
-    """FastAPI 应用工厂（支持注入测试配置、Mock 分析器与 Code MCP Client）。"""
+    """FastAPI 应用工厂（支持注入测试配置、Mock 分析器、Code MCP、RAG 与长期记忆）。"""
     resolved_settings = settings or AppSettings()
 
     @asynccontextmanager
@@ -154,6 +165,22 @@ def create_app(
                 async with open_code_inspector(resolved_settings) as opened:
                     yield opened
 
+        @asynccontextmanager
+        async def _rag_ctx():
+            if runbook_kb is not None:
+                yield runbook_kb
+            else:
+                async with open_runbook_kb(resolved_settings) as opened_kb:
+                    yield opened_kb
+
+        @asynccontextmanager
+        async def _memory_ctx():
+            if memory_store is not None:
+                yield memory_store
+            else:
+                async with open_memory_store(resolved_settings) as opened_mem:
+                    yield opened_mem
+
         try:
             async with (
                 open_lock_backend(resolved_settings) as lock_backend,
@@ -161,15 +188,21 @@ def create_app(
                 open_session_manager(resolved_settings, lock_backend) as session_mgr,
                 open_checkpointer(resolved_settings) as checkpointer,
                 _inspector_ctx() as active_inspector,
+                _rag_ctx() as active_kb,
+                _memory_ctx() as active_memory,
             ):
                 graph = build_incident_graph(
                     active_analyzer,
                     checkpointer,
                     code_inspector=active_inspector,
+                    runbook_kb=active_kb,
+                    memory_store=active_memory,
                     log_budget_chars=resolved_settings.llm_log_budget_chars,
                     log_error_context_lines=resolved_settings.log_error_context_lines,
                     max_history_rounds=resolved_settings.max_history_rounds,
                     code_mcp_max_calls=resolved_settings.code_mcp_max_calls,
+                    rag_top_k=resolved_settings.rag_top_k,
+                    rag_rewrite_threshold=resolved_settings.rag_rewrite_threshold,
                 )
                 app.state.settings = resolved_settings
                 app.state.locks = lock_backend
@@ -177,6 +210,8 @@ def create_app(
                 app.state.sessions = session_mgr
                 app.state.analyzer = active_analyzer
                 app.state.code_inspector = active_inspector
+                app.state.runbook_kb = active_kb
+                app.state.memory_store = active_memory
                 app.state.graph = graph
                 app.state.bg_tasks = set()
                 try:
@@ -192,8 +227,8 @@ def create_app(
                 await active_analyzer.aclose()
 
     app = FastAPI(
-        title="AIOps Multi-Agent RCA Platform (Phase 2B)",
-        version="0.3.0",
+        title="AIOps Multi-Agent RCA Platform (Phase 3A)",
+        version="0.4.0",
         lifespan=lifespan,
     )
 
@@ -336,6 +371,7 @@ def create_app(
     @app.get("/health")
     async def health() -> dict[str, Any]:
         cfg: AppSettings = app.state.settings
+        kb: RunbookKnowledgeBase | None = app.state.runbook_kb
         return {
             "status": "ok",
             "checkpoint_backend": cfg.checkpoint_backend,
@@ -346,9 +382,20 @@ def create_app(
             "code_mcp_workspace": str(cfg.code_mcp_workspace)
             if app.state.code_inspector.enabled
             else None,
+            "rag_enabled": bool(kb is not None),
+            "rag_chunks": kb.chunk_count if kb is not None else 0,
+            "memory_backend": cfg.memory_backend,
             "model": cfg.llm_model,
             "mock_mode": cfg.use_mock_llm or isinstance(app.state.analyzer, RuleBasedMockAnalyzer),
         }
+
+    @app.get("/api/v1/memories", response_model=list[IncidentMemoryRecord])
+    async def list_memories(
+        limit: int = Query(default=20, ge=1, le=100),
+        x_user_id: str = Header(default="demo-user", alias="X-User-Id"),
+    ) -> list[IncidentMemoryRecord]:
+        memories: IncidentMemoryStore = app.state.memory_store
+        return await memories.list_memories(_get_user_id(x_user_id), limit=limit)
 
     @app.post("/api/v1/sessions", response_model=SessionInfo, status_code=status.HTTP_201_CREATED)
     async def create_session(
@@ -454,18 +501,22 @@ def create_app(
 
             # 新一轮启动时显式清零上轮审批、Multi-Agent 中间态与报告，保留 run_history / messages
             graph_input = {
+                "owner_id": owner_id,
                 "incident_summary": body.incident_summary,
                 "raw_logs": effective_logs,
                 "investigation_plan": "",
                 "search_targets": [],
                 "log_findings": {},
                 "code_findings": {},
+                "runbook_findings": {},
                 "verification_status": "",
                 "critic_notes": "",
+                "citations": [],
                 "approval_decision": "",
                 "approval_comment": "",
                 "execution_result": "",
                 "final_report": "",
+                "saved_memory_id": "",
                 "log_truncated": False,
                 "run_token_usage": {
                     "__reset__": 1,
@@ -632,7 +683,9 @@ app = create_app()
 def main() -> None:
     settings = AppSettings()
     needs_selector = (
-        settings.checkpoint_backend == "postgres" or settings.session_backend == "postgres"
+        settings.checkpoint_backend == "postgres"
+        or settings.session_backend == "postgres"
+        or settings.memory_backend == "postgres"
     )
     if needs_selector:
         configure_windows_event_loop()

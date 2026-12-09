@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AIOps RCA Multi-Agent (Phase 2B)</title>
+  <title>AIOps RCA Multi-Agent (Phase 3A)</title>
   <style>
     :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #e2e8f0; --muted: #94a3b8; --blue: #38bdf8; --green: #34d399; --amber: #fbbf24; --red: #f87171; }
     * { box-sizing: border-box; }
@@ -146,7 +146,7 @@ async function loadHealth() {
     const res = await fetch("/health");
     const h = await res.json();
     document.getElementById("infraBadge").textContent =
-      `ckpt=${h.checkpoint_backend} | sess=${h.session_backend} | lock=${h.lock_backend} | stream=${h.stream_backend} | mcp=${h.code_mcp_enabled ? "on" : "off"}`;
+      `ckpt=${h.checkpoint_backend} | sess=${h.session_backend} | lock=${h.lock_backend} | stream=${h.stream_backend} | mcp=${h.code_mcp_enabled ? "on" : "off"} | rag=${h.rag_chunks || 0}chunks | mem=${h.memory_backend}`;
   } catch {
     document.getElementById("infraBadge").textContent = "后端状态未知";
   }

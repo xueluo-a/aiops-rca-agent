@@ -15,7 +15,16 @@ from aiops_agent.api import create_app
 from aiops_agent.config import AppSettings
 from aiops_agent.graph import build_incident_graph, make_thread_config
 from aiops_agent.mcp_client import StdioCodeMCPClient, resolve_project_path
-from aiops_agent.schemas import CodeFindings, DiagnosisResult, LogFindings, TokenUsage, TriageResult
+from aiops_agent.rag import RunbookKnowledgeBase
+from aiops_agent.schemas import (
+    CodeFindings,
+    DiagnosisResult,
+    LogFindings,
+    RetrievedChunk,
+    RunbookFindings,
+    TokenUsage,
+    TriageResult,
+)
 
 
 def _make_settings(tmp_path: Path, **overrides: Any) -> AppSettings:
@@ -26,8 +35,10 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> AppSettings:
         SESSION_BACKEND="sqlite",
         LOCK_BACKEND="memory",
         STREAM_BACKEND="memory",
+        MEMORY_BACKEND="sqlite",
         SQLITE_DB_PATH=tmp_path / "checkpoints.db",
         SESSION_DB_PATH=tmp_path / "sessions.db",
+        MEMORY_DB_PATH=tmp_path / "memories.db",
         **overrides,
     )
 
@@ -44,12 +55,13 @@ def _parse_sse_frames(raw_text: str) -> list[dict[str, Any]]:
 
 
 class _ParallelProbeAnalyzer:
-    """用 asyncio.Event 栅栏验证并行节点并发执行与 Token Reducer。"""
+    """用 asyncio.Event 栅栏验证 3 路并行节点并发执行与 Token Reducer。"""
 
     def __init__(self) -> None:
         self._log_entered = asyncio.Event()
         self._code_entered = asyncio.Event()
-        self.both_ran_concurrently = False
+        self._runbook_entered = asyncio.Event()
+        self.all_three_ran_concurrently = False
 
     async def triage(
         self,
@@ -61,8 +73,8 @@ class _ParallelProbeAnalyzer:
         return TriageResult(
             severity="P2",
             category="并行探针测试",
-            key_symptoms=["并发扇出/扇入测试"],
-            investigation_plan="同时启动 Log Agent 与 Code Agent",
+            key_symptoms=["三路并发扇出/扇入测试"],
+            investigation_plan="同时启动 Log Agent、Code Agent 与 Runbook Agent",
             search_targets=["OrderReportService"],
             llm_usage=TokenUsage(prompt_tokens=100, completion_tokens=20, cached_tokens=50),
         )
@@ -77,7 +89,8 @@ class _ParallelProbeAnalyzer:
     ) -> LogFindings:
         self._log_entered.set()
         await asyncio.wait_for(self._code_entered.wait(), timeout=2.0)
-        self.both_ran_concurrently = True
+        await asyncio.wait_for(self._runbook_entered.wait(), timeout=2.0)
+        self.all_three_ran_concurrently = True
         return LogFindings(
             timeline_summary="t0 -> t1",
             key_errors=["err1"],
@@ -96,6 +109,7 @@ class _ParallelProbeAnalyzer:
     ) -> CodeFindings:
         self._code_entered.set()
         await asyncio.wait_for(self._log_entered.wait(), timeout=2.0)
+        await asyncio.wait_for(self._runbook_entered.wait(), timeout=2.0)
         return CodeFindings(
             mcp_enabled=True,
             searched_targets=["OrderReportService"],
@@ -105,6 +119,28 @@ class _ParallelProbeAnalyzer:
             llm_usage=TokenUsage(prompt_tokens=300, completion_tokens=40, cached_tokens=150),
         )
 
+    async def consult_runbooks(
+        self,
+        incident_summary: str,
+        triage: TriageResult,
+        retrieved_runbooks: list[RetrievedChunk],
+        retrieved_memories: list[RetrievedChunk],
+        *,
+        queries_used: list[str],
+        rewritten: bool,
+    ) -> RunbookFindings:
+        self._runbook_entered.set()
+        await asyncio.wait_for(self._log_entered.wait(), timeout=2.0)
+        await asyncio.wait_for(self._code_entered.wait(), timeout=2.0)
+        return RunbookFindings(
+            rag_enabled=True,
+            queries_used=queries_used,
+            rewritten=rewritten,
+            citations=[c.citation for c in retrieved_runbooks],
+            guidance_summary="runbook summary",
+            llm_usage=TokenUsage(prompt_tokens=150, completion_tokens=10, cached_tokens=50),
+        )
+
     async def critic_review(
         self,
         incident_summary: str,
@@ -112,6 +148,7 @@ class _ParallelProbeAnalyzer:
         log_findings: LogFindings,
         code_findings: CodeFindings,
         *,
+        runbook_findings: RunbookFindings | None = None,
         history_context: str = "",
     ) -> DiagnosisResult:
         return DiagnosisResult(
@@ -121,7 +158,8 @@ class _ParallelProbeAnalyzer:
             risk_level="low",
             proposed_action="observe_only",
             verification_status="corroborated",
-            critic_notes="双节点交叉印证完成",
+            critic_notes="三节点交叉印证完成",
+            citations=list(runbook_findings.citations) if runbook_findings else [],
             llm_usage=TokenUsage(prompt_tokens=400, completion_tokens=50, cached_tokens=200),
         )
 
@@ -131,8 +169,10 @@ class _ParallelProbeAnalyzer:
 
 async def test_parallel_fanout_fanin_and_usage_reducer(tmp_path: Path) -> None:
     probe = _ParallelProbeAnalyzer()
+    kb = RunbookKnowledgeBase(runbooks_dir=Path("samples/runbooks"))
+    await kb.initialize()
     async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "ckpt_parallel.db")) as saver:
-        graph = build_incident_graph(probe, saver)
+        graph = build_incident_graph(probe, saver, runbook_kb=kb)
         config = make_thread_config("sess_parallel")
 
         res1 = await graph.ainvoke(
@@ -148,16 +188,16 @@ async def test_parallel_fanout_fanin_and_usage_reducer(tmp_path: Path) -> None:
             },
             config,
         )
-        assert probe.both_ran_concurrently is True
-        # 100+200+300+400 = 1000 prompt, 20+30+40+50 = 140 completion, 50+100+150+200 = 500 cached
+        assert probe.all_three_ran_concurrently is True
+        # prompt: 100+200+300+150+400=1150, completion: 150, cached: 550
         assert res1["run_token_usage"] == {
-            "prompt_tokens": 1000,
-            "completion_tokens": 140,
-            "cached_tokens": 500,
+            "prompt_tokens": 1150,
+            "completion_tokens": 150,
+            "cached_tokens": 550,
         }
         assert res1["verification_status"] == "corroborated"
 
-        # 第 2 轮显式传 __reset__=1，必须清零上一轮 Token 统计而不是累加成 2000
+        # 第 2 轮显式传 __reset__=1，必须清零上一轮 Token 统计而不是叠加翻倍
         res2 = await graph.ainvoke(
             {
                 "incident_summary": "并行测试第2轮",
@@ -172,9 +212,9 @@ async def test_parallel_fanout_fanin_and_usage_reducer(tmp_path: Path) -> None:
             config,
         )
         assert res2["run_token_usage"] == {
-            "prompt_tokens": 1000,
-            "completion_tokens": 140,
-            "cached_tokens": 500,
+            "prompt_tokens": 1150,
+            "completion_tokens": 150,
+            "cached_tokens": 550,
         }
 
 

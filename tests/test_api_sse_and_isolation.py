@@ -14,13 +14,16 @@ from aiops_agent.graph import RuleBasedMockAnalyzer
 
 def _make_settings(tmp_path: Path) -> AppSettings:
     return AppSettings(
+        _env_file=None,  # type: ignore[call-arg]
         USE_MOCK_LLM=True,
         CHECKPOINT_BACKEND="sqlite",
         SESSION_BACKEND="sqlite",
         LOCK_BACKEND="memory",
         STREAM_BACKEND="memory",
+        MEMORY_BACKEND="sqlite",
         SQLITE_DB_PATH=tmp_path / "checkpoints.db",
         SESSION_DB_PATH=tmp_path / "sessions.db",
+        MEMORY_DB_PATH=tmp_path / "memories.db",
     )
 
 

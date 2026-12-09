@@ -100,6 +100,47 @@ class CodeFindings(BaseModel):
     llm_usage: TokenUsage = Field(default_factory=TokenUsage)
 
 
+class RetrievedChunk(BaseModel):
+    """混合检索命中的 Runbook 分块或历史故障经验记录（带可点击溯源 Citation）。"""
+
+    citation: str
+    source_type: Literal["runbook", "memory"]
+    doc_name: str
+    section_title: str
+    snippet: str
+    bm25_score: float = 0.0
+    vector_score: float = 0.0
+    rrf_score: float = 0.0
+    rerank_score: float = 0.0
+
+
+class RunbookFindings(BaseModel):
+    rag_enabled: bool = True
+    queries_used: list[str] = Field(default_factory=list)
+    rewritten: bool = False
+    runbook_hits: list[RetrievedChunk] = Field(default_factory=list)
+    memory_hits: list[RetrievedChunk] = Field(default_factory=list)
+    citations: list[str] = Field(default_factory=list)
+    guidance_summary: str = ""
+    llm_usage: TokenUsage = Field(default_factory=TokenUsage)
+
+
+class IncidentMemoryRecord(BaseModel):
+    """跨会话沉淀的长期故障经验（已验证根因与有效止血方案）。"""
+
+    memory_id: str
+    owner_id: str
+    fingerprint: str
+    incident_summary: str
+    severity: str
+    category: str
+    root_cause_summary: str
+    verified_fix: str
+    verification_status: str
+    hit_count: int = 1
+    updated_at: str
+
+
 class DiagnosisResult(BaseModel):
     suspected_root_cause: str
     evidence: list[str]
@@ -108,6 +149,7 @@ class DiagnosisResult(BaseModel):
     proposed_action: str
     verification_status: VerificationStatus = "log_only"
     critic_notes: str = ""
+    citations: list[str] = Field(default_factory=list)
     llm_usage: TokenUsage = Field(default_factory=TokenUsage)
 
 
