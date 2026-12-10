@@ -118,6 +118,46 @@ class AppSettings(BaseSettings):
     )
     memory_db_path: Path = Field(default=Path("data/memories.db"), alias="MEMORY_DB_PATH")
 
+    # 日志分析安全沙箱配置（第 3B 期：对超大日志在受控子进程 / 无网 Docker 中跑 Python 精确统计）
+    log_sandbox_backend: Literal["disabled", "local", "docker"] = Field(
+        default="local",
+        alias="LOG_SANDBOX_BACKEND",
+    )
+    log_sandbox_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        le=60.0,
+        alias="LOG_SANDBOX_TIMEOUT_SECONDS",
+    )
+    log_sandbox_max_output_chars: int = Field(
+        default=4_000,
+        ge=500,
+        le=20_000,
+        alias="LOG_SANDBOX_MAX_OUTPUT_CHARS",
+    )
+    log_sandbox_docker_image: str = Field(
+        default="python:3.12-alpine",
+        alias="LOG_SANDBOX_DOCKER_IMAGE",
+    )
+    log_sandbox_memory_mb: int = Field(
+        default=256,
+        ge=64,
+        le=2048,
+        alias="LOG_SANDBOX_MEMORY_MB",
+    )
+    log_sandbox_cpus: float = Field(
+        default=0.5,
+        gt=0.0,
+        le=4.0,
+        alias="LOG_SANDBOX_CPUS",
+    )
+    log_sandbox_pids_limit: int = Field(
+        default=64,
+        ge=16,
+        le=512,
+        alias="LOG_SANDBOX_PIDS_LIMIT",
+    )
+
     # Web 服务配置
     app_host: str = Field(default="127.0.0.1", alias="APP_HOST")
     app_port: int = Field(default=8000, ge=1, le=65535, alias="APP_PORT")

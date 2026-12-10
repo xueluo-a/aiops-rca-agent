@@ -28,7 +28,7 @@ flowchart TD
 | **第 1 期（已完成）** | FastAPI + SSE + LangGraph 单图 + SQLite Checkpointer + 会话隔离 & 并发锁 + HITL `interrupt()`；已补齐**三段式智能日志截取**、**同会话多轮追问 (`run_history`)** 与 **`TokenUsage`/`cached_tokens` 统计** | 7+ 个 Mock 单测全绿；杀掉重启 uvicorn 后待审批会话照常恢复 | `FastAPI`、`SSE`、`LangGraph`、`Checkpoint`、`Session 隔离`、`HITL`、`Context Engineering` |
 | **第 2 期（已完成：2A 基础设施 + 2B Multi-Agent & MCP）** | **2A**：PostgreSQL Checkpointer + Redis Streams 断线续流 + 分布式锁 + 看门狗；**2B**：将 `mini-research-agent` 改造成 **Code MCP Server**，主图升级为 `Supervisor -> [Log Agent \|\| Code Agent] -> Critic` 并行协同与交叉核验 | 多子 Agent 并行查证、日志与源码定位交叉印证（`corroborated`）；Redis 断流与 PG 重启不丢状态 | `Multi-Agent`、`MCP`、`LangGraph Fan-Out/Fan-In`、`PostgreSQL Checkpointer`、`Redis Streams` |
 | **第 3A 期（已完成）** | **Agentic RAG**（`BM25 + 向量 + RRF + 二阶段 Rerank + Citation 引用溯源 + 低分自动 Query Rewrite`）；`Runbook Agent` 三路并行协同；**多租户长期故障记忆回流（`IncidentMemoryStore`）** | 模糊查询自动改写召回正确 SOP 并附带精确 `#L起-L止` 引用；已批准方案跨会话命中强化，被拒绝动作绝不污染记忆库 | `Agentic RAG`、`Hybrid Search`、`RRF`、`Rerank`、`Query Rewrite`、`Citation`、`Long-Term Memory` |
-| **第 3B 期（待开启）** | **Docker 日志分析安全沙箱**（无外网、限内存超时运行 Python/DuckDB 统计超大日志） | 几十 MB 超大日志不撑爆上下文，由沙箱输出聚合指标与采样堆栈 | `Docker 沙箱`、`Resource Limit` |
+| **第 3B 期（已完成）** | **安全日志分析沙箱**（`AST` 静态白名单 + 环境变量清洗 + 超时输出截断 + `LocalSubprocessSandbox` / 断网只读限额 `DockerLogSandbox`） | 全量日志精确统计行数/峰值分钟/P95 耗时；越权导入/`eval`/环境变量窃取/超时均被强拦截 | `Log Sandbox`、`AST Guard`、`Docker 隔离`、`p95 统计` |
 | **第 4 期** | 接入 **Langfuse** 观测；构建 **40~60 条真实故障 Eval 数据集**，对比“单 Agent 基线 vs Multi-Agent + 混合 RAG + 沙箱 + Critic”量化指标 | 产出带真实实验数据的评估报告，形成简历上的硬核量化战绩 | `Langfuse`、`OpenTelemetry`、`Eval`、`Prompt Cache` |
 
 ---

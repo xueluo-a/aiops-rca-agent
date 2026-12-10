@@ -83,11 +83,37 @@ class TriageResult(BaseModel):
     llm_usage: TokenUsage = Field(default_factory=TokenUsage)
 
 
+class LogSandboxStats(BaseModel):
+    """安全沙箱对全量原始日志做 Python 统计后的确定性指标（不受截断窗口丢数影响）。"""
+
+    total_lines: int = 0
+    total_chars: int = 0
+    level_counts: dict[str, int] = Field(default_factory=dict)
+    time_range: str = ""
+    peak_error_minute: str = ""
+    top_exceptions: list[str] = Field(default_factory=list)
+    http_5xx_count: int = 0
+    slow_duration_ms: dict[str, float] = Field(default_factory=dict)
+    top_components: list[str] = Field(default_factory=list)
+
+
+class LogSandboxResult(BaseModel):
+    enabled: bool = False
+    backend: str = "disabled"
+    ok: bool = False
+    duration_ms: float = 0.0
+    error: str = ""
+    stats: LogSandboxStats | None = None
+    summary: str = ""
+
+
 class LogFindings(BaseModel):
     timeline_summary: str
     key_errors: list[str]
     suspected_components: list[str]
     hypothesis: str
+    sandbox_summary: str = ""
+    sandbox_stats: LogSandboxStats | None = None
     llm_usage: TokenUsage = Field(default_factory=TokenUsage)
 
 

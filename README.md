@@ -2,7 +2,7 @@
 
 面向对象：`Agent 应用 / AI 后端工程师` 校招与日常实习核心主项目（基于 `FastAPI + SSE + LangGraph + Checkpointer + 混合 RAG + MCP + Docker 沙箱 + Eval` 4 期演进路线）。
 
-当前仓库已完成 **第 1 期（MVP）**、**第 2A 期（PG + Redis 断线续流）**、**第 2B 期（Multi-Agent + Code MCP）** 与 **第 3A 期（Agentic RAG + 长期故障经验记忆）**：
+当前仓库已完成 **第 1 期（MVP）**、**第 2A 期（PG + Redis 断线续流）**、**第 2B 期（Multi-Agent + Code MCP）**、**第 3A 期（Agentic RAG + 长期记忆）** 与 **第 3B 期（安全日志分析沙箱）**：
 * `FastAPI` + `SSE` 实时状态流式推送（生产者-消费者解耦，支持 `GET .../runs/{run_id}/events?after_seq=...` 与 `Last-Event-ID` 断线续流）；
 * `LangGraph` 状态机（`triage_node -> diagnose_node -> [approval_node | report_node]`）；
 * 多用户会话隔离（`X-User-Id` 越权返回 `403`）+ 单会话互斥锁（`InMemoryLockBackend` / Redis `SET NX EX` + 看门狗续期 + Lua 释放，防串线返回 `409`）；
@@ -70,3 +70,4 @@ uv run aiops-api
 * [docs/PHASE2A_INTERVIEW.md](docs/PHASE2A_INTERVIEW.md)：第 2A 期专属面试“八股文”与源码导读手册（15 道高频题：分布式锁 + 看门狗/Lua + Redis Streams 断线续流 + 竞态消除 + 锁感知自愈 + PG 跨平台踩坑 + 提示词注入防御 + 上下文管理/Prompt Cache）。
 * [docs/PHASE2B_INTERVIEW.md](docs/PHASE2B_INTERVIEW.md)：第 2B 期专属面试速记卡（Code MCP `stdio` 解耦、LangGraph 并行 Fan-Out/Fan-In 与 `InvalidUpdateError`、子 Agent 上下文隔离、Critic 交叉验证）。
 * [docs/PHASE3A_INTERVIEW.md](docs/PHASE3A_INTERVIEW.md)：第 3A 期专属面试速记卡（BM25+向量+RRF+精排、Agentic Query Rewrite、Citation 溯源防幻觉、长期记忆回流过滤与多租户隔离）。
+* [docs/PHASE3B_INTERVIEW.md](docs/PHASE3B_INTERVIEW.md)：第 3B 期专属面试速记卡（日志安全沙箱 4 层纵深防御、AST 白名单、环境变量清洗、Docker 加固参数与防僵尸容器清理）。

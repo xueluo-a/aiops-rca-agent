@@ -28,6 +28,7 @@ from aiops_agent.locks import LockLease, open_lock_backend
 from aiops_agent.mcp_client import CodeInspector, open_code_inspector
 from aiops_agent.memory import IncidentMemoryStore, open_memory_store
 from aiops_agent.rag import RunbookKnowledgeBase, open_runbook_kb
+from aiops_agent.sandbox import LogSandbox, open_log_sandbox
 from aiops_agent.schemas import (
     ApprovalRequest,
     ApprovalRequiredEvent,
@@ -103,7 +104,9 @@ def _summarize_node_output(node_name: str, payload: dict[str, Any]) -> str:
         )
     if node_name == "log_agent_node":
         lf = payload.get("log_findings") or {}
-        return f"Log Agent 取证完成：{lf.get('hypothesis', '')}"
+        stats = lf.get("sandbox_stats") or {}
+        sbx_note = f"（沙箱统计 {stats.get('total_lines', 0)} 行）" if stats else ""
+        return f"Log Agent 取证完成{sbx_note}：{lf.get('hypothesis', '')}"
     if node_name == "code_agent_node":
         cf = payload.get("code_findings") or {}
         calls = cf.get("tool_calls_made") or []
@@ -142,8 +145,9 @@ def create_app(
     code_inspector: CodeInspector | None = None,
     runbook_kb: RunbookKnowledgeBase | None = None,
     memory_store: IncidentMemoryStore | None = None,
+    log_sandbox: LogSandbox | None = None,
 ) -> FastAPI:
-    """FastAPI 应用工厂（支持注入测试配置、Mock 分析器、Code MCP、RAG 与长期记忆）。"""
+    """FastAPI 应用工厂（支持注入测试配置、Mock 分析器、Code MCP、RAG、长期记忆与安全沙箱）。"""
     resolved_settings = settings or AppSettings()
 
     @asynccontextmanager
@@ -181,6 +185,14 @@ def create_app(
                 async with open_memory_store(resolved_settings) as opened_mem:
                     yield opened_mem
 
+        @asynccontextmanager
+        async def _sandbox_ctx():
+            if log_sandbox is not None:
+                yield log_sandbox
+            else:
+                async with open_log_sandbox(resolved_settings) as opened_sbx:
+                    yield opened_sbx
+
         try:
             async with (
                 open_lock_backend(resolved_settings) as lock_backend,
@@ -190,6 +202,7 @@ def create_app(
                 _inspector_ctx() as active_inspector,
                 _rag_ctx() as active_kb,
                 _memory_ctx() as active_memory,
+                _sandbox_ctx() as active_sandbox,
             ):
                 graph = build_incident_graph(
                     active_analyzer,
@@ -197,6 +210,7 @@ def create_app(
                     code_inspector=active_inspector,
                     runbook_kb=active_kb,
                     memory_store=active_memory,
+                    log_sandbox=active_sandbox,
                     log_budget_chars=resolved_settings.llm_log_budget_chars,
                     log_error_context_lines=resolved_settings.log_error_context_lines,
                     max_history_rounds=resolved_settings.max_history_rounds,
@@ -212,6 +226,7 @@ def create_app(
                 app.state.code_inspector = active_inspector
                 app.state.runbook_kb = active_kb
                 app.state.memory_store = active_memory
+                app.state.log_sandbox = active_sandbox
                 app.state.graph = graph
                 app.state.bg_tasks = set()
                 try:
@@ -227,8 +242,8 @@ def create_app(
                 await active_analyzer.aclose()
 
     app = FastAPI(
-        title="AIOps Multi-Agent RCA Platform (Phase 3A)",
-        version="0.4.0",
+        title="AIOps Multi-Agent RCA Platform (Phase 3B)",
+        version="0.5.0",
         lifespan=lifespan,
     )
 
@@ -385,6 +400,7 @@ def create_app(
             "rag_enabled": bool(kb is not None),
             "rag_chunks": kb.chunk_count if kb is not None else 0,
             "memory_backend": cfg.memory_backend,
+            "log_sandbox_backend": app.state.log_sandbox.backend_name,
             "model": cfg.llm_model,
             "mock_mode": cfg.use_mock_llm or isinstance(app.state.analyzer, RuleBasedMockAnalyzer),
         }

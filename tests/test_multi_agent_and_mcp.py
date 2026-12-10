@@ -85,6 +85,7 @@ class _ParallelProbeAnalyzer:
         raw_logs: str,
         triage: TriageResult,
         *,
+        sandbox_result: Any = None,
         history_context: str = "",
     ) -> LogFindings:
         self._log_entered.set()

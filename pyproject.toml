@@ -1,7 +1,7 @@
 [project]
 name = "aiops-rca-agent"
-version = "0.4.0"
-description = "AIOps Multi-Agent Root Cause Analysis Platform (Phase 3A: Agentic RAG + Incident Memory)"
+version = "0.5.0"
+description = "AIOps Multi-Agent Root Cause Analysis Platform (Phase 3B: Agentic RAG + Memory + Log Sandbox)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

@@ -25,6 +25,7 @@ from aiops_agent.context import (
 from aiops_agent.mcp_client import CodeInspector, NullCodeInspector
 from aiops_agent.memory import IncidentMemoryStore, build_incident_fingerprint
 from aiops_agent.rag import RunbookKnowledgeBase
+from aiops_agent.sandbox import LogSandbox, NullLogSandbox
 from aiops_agent.schemas import (
     CodeFindings,
     IncidentMemoryRecord,
@@ -140,6 +141,7 @@ def build_incident_graph(
     code_inspector: CodeInspector | None = None,
     runbook_kb: RunbookKnowledgeBase | None = None,
     memory_store: IncidentMemoryStore | None = None,
+    log_sandbox: LogSandbox | None = None,
     log_budget_chars: int = 8_000,
     log_error_context_lines: int = 2,
     max_history_rounds: int = 3,
@@ -147,17 +149,18 @@ def build_incident_graph(
     rag_top_k: int = 3,
     rag_rewrite_threshold: float = 0.35,
 ):
-    """构建 Phase 3A 三路并行 Multi-Agent 状态机并挂载 Checkpointer。
+    """构建 Phase 3B 三路并行 + 安全沙箱状态机并挂载 Checkpointer。
 
     流转路径：
       START -> supervisor_node
-        ├──(并行 Fan-Out)──> log_agent_node     ──┐
-        ├──(并行 Fan-Out)──> code_agent_node    ──┼──(Fan-In)──> critic_node
-        └──(并行 Fan-Out)──> runbook_agent_node ──┘
+        ├──(并行 Fan-Out)──> log_agent_node (含安全沙箱全量统计) ──┐
+        ├──(并行 Fan-Out)──> code_agent_node (Code MCP)         ──┼──(Fan-In)──> critic_node
+        └──(并行 Fan-Out)──> runbook_agent_node (Agentic RAG)  ──┘
           ├─ risk_level == "high" -> approval_node (interrupt) -> report_node (含记忆回流) -> END
           └─ risk_level == "low"  ------------------------------> report_node (含记忆回流) -> END
     """
     inspector = code_inspector or NullCodeInspector()
+    active_sandbox = log_sandbox or NullLogSandbox()
 
     async def supervisor_node(state: IncidentState) -> dict[str, Any]:
         summary = state.get("incident_summary", "")
@@ -190,10 +193,12 @@ def build_incident_graph(
 
     async def log_agent_node(state: IncidentState) -> dict[str, Any]:
         # 注意并发安全：log_agent_node 只写 messages / log_findings / run_token_usage(有Reducer)
-        # 绝不写 log_truncated 等与兄弟节点或上游重复的普通标量键！
+        # 先把全量 raw_logs 送进安全沙箱跑精确统计，再把截断日志 + 精确统计喂给分析器
         triage = cast_triage(dict(state))
+        raw_logs = state.get("raw_logs", "")
+        sandbox_res = await active_sandbox.analyze_logs(raw_logs)
         prepared_logs, _ = smart_truncate_logs(
-            state.get("raw_logs", ""),
+            raw_logs,
             log_budget_chars,
             context_lines=log_error_context_lines,
         )
@@ -202,6 +207,7 @@ def build_incident_graph(
             state.get("incident_summary", ""),
             prepared_logs,
             triage,
+            sandbox_result=sandbox_res,
             history_context=history_ctx,
         )
         trace = AIMessage(content=f"[LogAgent] {findings.hypothesis}")
@@ -498,6 +504,14 @@ def build_incident_graph(
             rag_lines.append(f"- 经验沉淀：已回流至长期故障记忆库 (`memory:{saved_memory_id}`)")
         rag_body = "\n".join(rag_lines) if rag_lines else "- (未命中知识库或历史记忆)"
 
+        log_findings_data = state.get("log_findings") or {}
+        sandbox_summary = str(log_findings_data.get("sandbox_summary", ""))
+        sandbox_section = (
+            f"### 日志全量统计（安全沙箱）\n- {sandbox_summary}\n\n"
+            if sandbox_summary
+            else ""
+        )
+
         evidence_lines = "\n".join(f"- `{item}`" for item in state.get("evidence", []))
         symptom_lines = "\n".join(f"- {item}" for item in state.get("key_symptoms", []))
         report = (
@@ -510,6 +524,7 @@ def build_incident_graph(
             f"{note_line}\n"
             f"### 关键异常现象\n{symptom_lines or '- (无)'}\n\n"
             f"### 根因定位\n{state.get('suspected_root_cause', '')}\n\n"
+            f"{sandbox_section}"
             f"### 综合证据（日志 + 代码）\n{evidence_lines or '- (无)'}\n\n"
             f"### 代码核验证据（Code MCP）\n{code_body}\n\n"
             f"### 运维知识库与历史记忆引用（Agentic RAG）\n{rag_body}\n\n"

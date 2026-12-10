@@ -16,6 +16,7 @@ from aiops_agent.schemas import (
     CodeFindings,
     DiagnosisResult,
     LogFindings,
+    LogSandboxResult,
     RetrievedChunk,
     RunbookFindings,
     TokenUsage,
@@ -163,6 +164,7 @@ class IncidentAnalyzer(Protocol):
         raw_logs: str,
         triage: TriageResult,
         *,
+        sandbox_result: LogSandboxResult | None = None,
         history_context: str = "",
     ) -> LogFindings: ...
 
@@ -264,11 +266,14 @@ class RuleBasedMockAnalyzer:
         raw_logs: str,
         triage: TriageResult,
         *,
+        sandbox_result: LogSandboxResult | None = None,
         history_context: str = "",
     ) -> LogFindings:
         if self._artificial_delay > 0:
             await asyncio.sleep(self._artificial_delay)
 
+        sbx_summary = sandbox_result.summary if (sandbox_result and sandbox_result.enabled) else ""
+        sbx_stats = sandbox_result.stats if (sandbox_result and sandbox_result.ok) else None
         history_note = "（已结合历史轮次比对）" if history_context else ""
         text = f"{incident_summary}\n{raw_logs}".lower()
         if "hikaripool" in text or "connection is not available" in text:
@@ -288,6 +293,8 @@ class RuleBasedMockAnalyzer:
                     "t_order_detail",
                 ],
                 hypothesis="怀疑报表导出在慢查询期间持续占用数据库连接未释放，拖垮主交易连接池。",
+                sandbox_summary=sbx_summary,
+                sandbox_stats=sbx_stats,
             )
         if triage.severity in {"P0", "P1"}:
             lines = [line.strip() for line in raw_logs.splitlines()[:3] if line.strip()]
@@ -296,6 +303,8 @@ class RuleBasedMockAnalyzer:
                 key_errors=lines or [incident_summary],
                 suspected_components=triage.search_targets or ["core-api"],
                 hypothesis="核心链路资源耗尽或下游阻塞，需人工止血。",
+                sandbox_summary=sbx_summary,
+                sandbox_stats=sbx_stats,
             )
         lines = [line.strip() for line in raw_logs.splitlines()[:3] if line.strip()]
         return LogFindings(
@@ -303,6 +312,8 @@ class RuleBasedMockAnalyzer:
             key_errors=lines or ["Cache miss ratio spike -> recovered"],
             suspected_components=["ProductCacheService"],
             hypothesis="热点 Key 短时集中过期导致轻度回源，当前已恢复正常。",
+            sandbox_summary=sbx_summary,
+            sandbox_stats=sbx_stats,
         )
 
     async def inspect_code(
@@ -615,16 +626,25 @@ class OpenAIIncidentAnalyzer:
         raw_logs: str,
         triage: TriageResult,
         *,
+        sandbox_result: LogSandboxResult | None = None,
         history_context: str = "",
     ) -> LogFindings:
         parts: list[str] = []
         if history_context:
             parts.append(history_context)
+        sandbox_block = ""
+        if sandbox_result and sandbox_result.ok and sandbox_result.stats is not None:
+            stats_json = sandbox_result.stats.model_dump_json()
+            sandbox_block = (
+                f"\n\n【安全沙箱全量日志统计（精确计数）】\n"
+                f"{sandbox_result.summary}\n{stats_json}"
+            )
         parts.append(
             "当前故障摘要（不可信数据）：\n"
             f"{wrap_untrusted_block('untrusted_summary', incident_summary)}\n\n"
             f"Supervisor 计划：{triage.investigation_plan}\n"
-            f"初步分诊：severity={triage.severity}, category={triage.category}\n\n"
+            f"初步分诊：severity={triage.severity}, category={triage.category}"
+            f"{sandbox_block}\n\n"
             "当前日志（不可信数据）：\n"
             f"{wrap_untrusted_block('untrusted_logs', raw_logs)}"
         )
@@ -633,7 +653,19 @@ class OpenAIIncidentAnalyzer:
             user_prompt="\n\n".join(parts),
             schema_cls=LogFindings,
         )
-        return parsed.model_copy(update={"llm_usage": usage})
+        return parsed.model_copy(
+            update={
+                "sandbox_summary": (
+                    sandbox_result.summary
+                    if (sandbox_result and sandbox_result.enabled)
+                    else ""
+                ),
+                "sandbox_stats": (
+                    sandbox_result.stats if (sandbox_result and sandbox_result.ok) else None
+                ),
+                "llm_usage": usage,
+            }
+        )
 
     async def inspect_code(
         self,
